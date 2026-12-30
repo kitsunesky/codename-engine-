@@ -1,86 +1,95 @@
-import { useEffect, useRef, useState } from 'react';
-import { ChevronLeft, ChevronRight, Play } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowLeft } from 'lucide-react';
 import type { SongEntry } from '../types/codename';
 import type { RuntimeWeekAsset } from '../types/codenameXml';
 import { STORY_CHAR_ASSETS, loadSparrowBundle } from '../data/gameAssets';
+import { makeScoreKey, type ScoreMap } from '../engine/storage';
 import { sharedAudioEngine } from '../engine/audioEngine';
+import { CodenameCornerHud } from './CodenameCornerHud';
 import { SparrowSpriteCanvas } from './SparrowSpriteCanvas';
 
 interface StoryModeViewProps {
   songs: SongEntry[];
   xmlWeeks: RuntimeWeekAsset[];
+  scores: ScoreMap;
   onPlayWeek: (weekSongs: SongEntry[], difficulty: string) => void;
+  onBack: () => void;
 }
 
 interface WeekGroup {
   id: string;
-  title: string;
-  subtitle: string;
-  bannerUrl: string;
+  label: string;
+  opponentHeader: string;
   songs: SongEntry[];
   difficulties: string[];
   missingSongs?: string[];
 }
 
-export function StoryModeView({ songs, xmlWeeks, onPlayWeek }: StoryModeViewProps) {
-  const builtinSongs = songs.filter((s) => s.source === 'builtin');
-  const modSongs = songs.filter((s) => s.source === 'mod');
+function getDifficultyColor(diff: string): string {
+  const lower = diff.toLowerCase();
+  if (lower === 'easy') return '#12E25A';
+  if (lower === 'normal') return '#FACC15';
+  if (lower === 'hard') return '#F9393F';
+  return '#00E5FF';
+}
 
-  const weeks: WeekGroup[] = [
-    {
-      id: 'week-1',
-      title: 'Week 1: Rooftop Rehearsal',
-      subtitle: 'Built-in Codename Demo Session',
-      bannerUrl: builtinSongs[0]?.stageBackgroundUrl || '',
-      songs: builtinSongs,
-      difficulties: ['easy', 'normal', 'hard'],
-    },
-  ];
+export function StoryModeView({ songs, xmlWeeks, scores, onPlayWeek, onBack }: StoryModeViewProps) {
+  const builtinSongs = useMemo(() => songs.filter((s) => s.source === 'builtin'), [songs]);
+  const modSongs = useMemo(() => songs.filter((s) => s.source === 'mod'), [songs]);
 
-  // Append imported weeks/*.xml weeks, matching song names against library
-  for (const wk of xmlWeeks) {
-    const matched: SongEntry[] = [];
-    const missingSongs: string[] = [];
-    for (const ref of wk.data.songs) {
-      if (ref.hide) continue;
-      const needle = ref.name.trim().toLowerCase();
-      const found = songs.find(
-        (s) =>
-          s.meta.name.toLowerCase() === needle ||
-          (s.meta.displayName || '').toLowerCase() === needle ||
-          (ref.displayName && (s.meta.displayName || '').toLowerCase() === ref.displayName.toLowerCase()),
-      );
-      if (found) matched.push(found);
-      else missingSongs.push(ref.displayName || ref.name);
+  const weeks: WeekGroup[] = useMemo(() => {
+    const list: WeekGroup[] = [
+      {
+        id: 'week-1',
+        label: 'WEEK 1',
+        opponentHeader: 'DADDY DEAREST',
+        songs: builtinSongs,
+        difficulties: ['easy', 'normal', 'hard'],
+      },
+    ];
+
+    xmlWeeks.forEach((wk, idx) => {
+      const matched: SongEntry[] = [];
+      const missingSongs: string[] = [];
+      for (const ref of wk.data.songs) {
+        if (ref.hide) continue;
+        const needle = ref.name.trim().toLowerCase();
+        const found = songs.find(
+          (s) =>
+            s.meta.name.toLowerCase() === needle ||
+            (s.meta.displayName || '').toLowerCase() === needle ||
+            (ref.displayName && (s.meta.displayName || '').toLowerCase() === ref.displayName.toLowerCase()),
+        );
+        if (found) matched.push(found);
+        else missingSongs.push(ref.displayName || ref.name);
+      }
+      list.push({
+        id: wk.id,
+        label: `WEEK ${idx + 2}`,
+        opponentHeader: wk.data.name.toUpperCase(),
+        songs: matched,
+        difficulties: wk.data.difficulties.length > 0 ? wk.data.difficulties : ['easy', 'normal', 'hard'],
+        missingSongs,
+      });
+    });
+
+    if (modSongs.length > 0) {
+      const allDiffs = Array.from(new Set(modSongs.flatMap((s) => Object.keys(s.charts))));
+      list.push({
+        id: 'custom-mods',
+        label: `WEEK ${list.length + 1}`,
+        opponentHeader: 'CUSTOM MODS',
+        songs: modSongs,
+        difficulties: allDiffs.length > 0 ? allDiffs : ['hard'],
+      });
     }
-    weeks.push({
-      id: wk.id,
-      title: wk.data.name,
-      subtitle: `Imported week.xml · Chars: ${wk.data.chars.join(', ')}`,
-      bannerUrl: wk.bannerUrl || matched[0]?.stageBackgroundUrl || builtinSongs[0]?.stageBackgroundUrl || '',
-      songs: matched,
-      difficulties: wk.data.difficulties.length > 0 ? wk.data.difficulties : ['easy', 'normal', 'hard'],
-      missingSongs,
-    });
-  }
 
-  if (modSongs.length > 0) {
-    const allDiffs = Array.from(
-      new Set(modSongs.flatMap((s) => Object.keys(s.charts))),
-    );
-    weeks.push({
-      id: 'custom-mods',
-      title: 'Custom Mod Showcase',
-      subtitle: 'Locally Imported Codename Engine Charts',
-      bannerUrl: modSongs[0]?.stageBackgroundUrl || builtinSongs[0]?.stageBackgroundUrl || '',
-      songs: modSongs,
-      difficulties: allDiffs.length > 0 ? allDiffs : ['hard'],
-    });
-  }
+    return list;
+  }, [builtinSongs, modSongs, songs, xmlWeeks]);
 
   const [weekIdx, setWeekIdx] = useState(0);
   const activeWeek = weeks[weekIdx] || weeks[0];
-  const [selectedDiff, setSelectedDiff] = useState('normal');
+  const [selectedDiff, setSelectedDiff] = useState('hard');
   const [bfHeyActive, setBfHeyActive] = useState(false);
   const [bfHeyKey, setBfHeyKey] = useState(0);
   const enterTimerRef = useRef<number | null>(null);
@@ -100,13 +109,34 @@ export function StoryModeView({ songs, xmlWeeks, onPlayWeek }: StoryModeViewProp
     ? selectedDiff
     : activeWeek.difficulties[activeWeek.difficulties.length - 1] || 'hard';
 
-  const cycleWeek = (dir: number) => {
-    if (bfHeyActive) return;
-    sharedAudioEngine.playMenuSfx('scroll');
-    setWeekIdx((prev) => (prev + dir + weeks.length) % weeks.length);
-  };
+  const weekScore = useMemo(() => {
+    return activeWeek.songs.reduce((sum, s) => {
+      const rec = scores[makeScoreKey(s.id, effectiveDiff)];
+      return sum + (rec?.score || 0);
+    }, 0);
+  }, [activeWeek.songs, effectiveDiff, scores]);
 
-  const handleEnterWeek = () => {
+  const cycleWeek = useCallback(
+    (dir: number) => {
+      if (bfHeyActive || weeks.length <= 1) return;
+      sharedAudioEngine.playMenuSfx('scroll');
+      setWeekIdx((prev) => (prev + dir + weeks.length) % weeks.length);
+    },
+    [bfHeyActive, weeks.length],
+  );
+
+  const cycleDiff = useCallback(
+    (dir: number) => {
+      if (bfHeyActive || activeWeek.difficulties.length <= 1) return;
+      sharedAudioEngine.playMenuSfx('scroll');
+      const idx = Math.max(0, activeWeek.difficulties.indexOf(effectiveDiff));
+      const next = activeWeek.difficulties[(idx + dir + activeWeek.difficulties.length) % activeWeek.difficulties.length];
+      setSelectedDiff(next);
+    },
+    [activeWeek.difficulties, bfHeyActive, effectiveDiff],
+  );
+
+  const handleEnterWeek = useCallback(() => {
     if (bfHeyActive || activeWeek.songs.length === 0) return;
     sharedAudioEngine.unlock();
     sharedAudioEngine.playMenuSfx('confirm');
@@ -118,196 +148,256 @@ export function StoryModeView({ songs, xmlWeeks, onPlayWeek }: StoryModeViewProp
       setBfHeyActive(false);
       onPlayWeek(chosenSongs, chosenDiff);
     }, 780);
-  };
+  }, [activeWeek.songs, bfHeyActive, effectiveDiff, onPlayWeek]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (bfHeyActive) return;
+      if (e.code === 'Escape' || e.code === 'Backspace') {
+        e.preventDefault();
+        sharedAudioEngine.playMenuSfx('cancel');
+        onBack();
+      } else if (e.code === 'ArrowUp' || e.code === 'KeyW') {
+        e.preventDefault();
+        cycleWeek(-1);
+      } else if (e.code === 'ArrowDown' || e.code === 'KeyS') {
+        e.preventDefault();
+        cycleWeek(1);
+      } else if (e.code === 'ArrowLeft' || e.code === 'KeyA') {
+        e.preventDefault();
+        cycleDiff(-1);
+      } else if (e.code === 'ArrowRight' || e.code === 'KeyD') {
+        e.preventDefault();
+        cycleDiff(1);
+      } else if (e.code === 'Enter' || e.code === 'Space') {
+        e.preventDefault();
+        handleEnterWeek();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [bfHeyActive, cycleDiff, cycleWeek, handleEnterWeek, onBack]);
+
+  const diffColor = getDifficultyColor(effectiveDiff);
 
   return (
-    <main className="mx-auto max-w-6xl px-6 py-8">
-      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-white/10 pb-5">
-        <div>
-          <h1 className="font-display italic text-5xl font-extrabold uppercase tracking-tight text-white">
-            Story Mode
-          </h1>
-          <p className="mt-1 text-sm text-slate-400">
-            Select a week setlist and difficulty to play songs back-to-back.
-          </p>
-        </div>
+    <div className="relative flex h-screen w-full flex-col overflow-hidden bg-black select-none">
+      <CodenameCornerHud />
 
-        <div className="flex items-center gap-2">
-          <button
-            onClick={() => cycleWeek(-1)}
-            disabled={weeks.length <= 1 || bfHeyActive}
-            aria-label="Previous week"
-            className="flex h-10 w-10 items-center justify-center rounded-md border border-white/10 bg-[#1A1E29] text-slate-200 hover:bg-[#232938] disabled:opacity-35"
-          >
-            <ChevronLeft className="h-5 w-5" />
-          </button>
-          <span className="font-mono-tabular text-xs text-slate-300 px-2">
-            {weekIdx + 1} / {weeks.length}
+      {/* Top Pure Black Header Bar */}
+      <header className="relative z-10 flex h-14 shrink-0 items-center justify-between bg-black px-5 sm:px-7">
+        <div className="flex items-center gap-3">
+          <span className="fnf-pixel text-[clamp(1.1rem,2.4vw,1.8rem)] font-bold text-white leading-none">
+            WEEK SCORE:{weekScore}
           </span>
           <button
-            onClick={() => cycleWeek(1)}
-            disabled={weeks.length <= 1 || bfHeyActive}
-            aria-label="Next week"
-            className="flex h-10 w-10 items-center justify-center rounded-md border border-white/10 bg-[#1A1E29] text-slate-200 hover:bg-[#232938] disabled:opacity-35"
+            type="button"
+            onClick={() => {
+              sharedAudioEngine.playMenuSfx('cancel');
+              onBack();
+            }}
+            aria-label="Back to Main Menu"
+            className="ml-2 inline-flex items-center gap-1 rounded px-2 py-1 text-xs font-mono text-white/45 hover:text-white transition-colors cursor-pointer"
           >
-            <ChevronRight className="h-5 w-5" />
+            <ArrowLeft className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">ESC</span>
           </button>
         </div>
-      </div>
 
-      {/* Classic FNF Yellow Story Mode Stage Banner with Black-Outline Dad, BF, and GF */}
-      <section className="relative mt-6 overflow-hidden rounded-xl border-2 border-black bg-[#F9CF51] px-4 pt-6 pb-2 shadow-[0_8px_24px_rgba(0,0,0,0.45)]">
-        <div className="flex items-center justify-between px-3 pb-2">
-          <span className="font-display italic text-2xl md:text-3xl font-extrabold uppercase tracking-tight text-black">
-            {activeWeek.title}
-          </span>
-          <span className="text-xs font-bold uppercase tracking-wider text-black/75">
-            {activeWeek.subtitle}
-          </span>
+        <div className="fnf-pixel text-[clamp(1rem,2.2vw,1.65rem)] text-white/75 uppercase tracking-wide truncate max-w-[46%]">
+          {activeWeek.opponentHeader}
+        </div>
+      </header>
+
+      {/* Middle Edge-to-Edge Solid #F9CF51 Yellow Band with Black-Outline Characters */}
+      <section className="relative flex w-full flex-1 items-end justify-around overflow-hidden bg-[#F9CF51] px-4 sm:px-10 pt-4">
+        <div className="mix-blend-multiply flex items-end justify-center h-full max-h-[420px]">
+          <SparrowSpriteCanvas
+            imageUrl={STORY_CHAR_ASSETS.dad.imageUrl}
+            xmlUrl={STORY_CHAR_ASSETS.dad.xmlUrl}
+            prefix={STORY_CHAR_ASSETS.dad.idlePrefix}
+            fps={24}
+            loop
+            height={360}
+            align="bottom-center"
+            padRatio={0.03}
+            ariaLabel="Daddy Dearest"
+            className="max-h-[52vh] w-auto"
+          />
         </div>
 
-        <div className="grid grid-cols-3 items-end justify-items-center gap-2 min-h-[250px] md:min-h-[290px] overflow-hidden">
-          <div className="flex items-end justify-center">
-            <SparrowSpriteCanvas
-              imageUrl={STORY_CHAR_ASSETS.dad.imageUrl}
-              xmlUrl={STORY_CHAR_ASSETS.dad.xmlUrl}
-              prefix={STORY_CHAR_ASSETS.dad.idlePrefix}
-              fps={24}
-              loop
-              height={265}
-              align="bottom-center"
-              padRatio={0.04}
-              ariaLabel="Daddy Dearest"
-              className="max-w-full h-auto"
-            />
-          </div>
+        <div className="mix-blend-multiply flex items-end justify-center h-full max-h-[420px]">
+          <SparrowSpriteCanvas
+            imageUrl={STORY_CHAR_ASSETS.bf.imageUrl}
+            xmlUrl={STORY_CHAR_ASSETS.bf.xmlUrl}
+            prefix={bfHeyActive ? STORY_CHAR_ASSETS.bf.heyPrefix : STORY_CHAR_ASSETS.bf.idlePrefix}
+            fps={24}
+            loop={!bfHeyActive}
+            restartKey={bfHeyActive ? `hey-${bfHeyKey}` : 'idle'}
+            height={255}
+            align="bottom-center"
+            padRatio={0.03}
+            ariaLabel={bfHeyActive ? 'Boyfriend Hey!' : 'Boyfriend'}
+            className="max-h-[40vh] w-auto"
+          />
+        </div>
 
-          <div className="flex items-end justify-center">
-            <SparrowSpriteCanvas
-              imageUrl={STORY_CHAR_ASSETS.bf.imageUrl}
-              xmlUrl={STORY_CHAR_ASSETS.bf.xmlUrl}
-              prefix={bfHeyActive ? STORY_CHAR_ASSETS.bf.heyPrefix : STORY_CHAR_ASSETS.bf.idlePrefix}
-              fps={24}
-              loop={!bfHeyActive}
-              restartKey={bfHeyActive ? `hey-${bfHeyKey}` : 'idle'}
-              height={175}
-              align="bottom-center"
-              padRatio={0.04}
-              ariaLabel={bfHeyActive ? 'Boyfriend Hey!' : 'Boyfriend'}
-              className="max-w-full h-auto"
-            />
-          </div>
-
-          <div className="flex items-end justify-center">
-            <SparrowSpriteCanvas
-              imageUrl={STORY_CHAR_ASSETS.gf.imageUrl}
-              xmlUrl={STORY_CHAR_ASSETS.gf.xmlUrl}
-              prefix={STORY_CHAR_ASSETS.gf.idlePrefix}
-              fps={24}
-              loop
-              height={235}
-              align="bottom-center"
-              padRatio={0.04}
-              ariaLabel="Girlfriend"
-              className="max-w-full h-auto"
-            />
-          </div>
+        <div className="mix-blend-multiply flex items-end justify-center h-full max-h-[420px]">
+          <SparrowSpriteCanvas
+            imageUrl={STORY_CHAR_ASSETS.gf.imageUrl}
+            xmlUrl={STORY_CHAR_ASSETS.gf.xmlUrl}
+            prefix={STORY_CHAR_ASSETS.gf.idlePrefix}
+            fps={24}
+            loop
+            height={315}
+            align="bottom-center"
+            padRatio={0.03}
+            ariaLabel="Girlfriend"
+            className="max-h-[46vh] w-auto"
+          />
         </div>
       </section>
 
-      <div className="mt-7 grid grid-cols-1 lg:grid-cols-12 gap-7 items-stretch">
-        {/* Week Tracks */}
-        <div className="lg:col-span-7 rounded-xl border border-white/10 bg-[#161A24] p-6">
-          <h3 className="text-sm font-semibold text-white">Tracklist</h3>
-          <ul className="mt-4 divide-y divide-white/8">
-            {activeWeek.songs.map((song, idx) => (
-              <li key={song.id} className="flex items-center justify-between py-3 text-sm">
-                <div className="flex items-center gap-3 min-w-0">
-                  <span className="font-mono-tabular text-xs text-slate-500">
-                    0{idx + 1}.
-                  </span>
-                  <span className="font-medium text-white truncate">
-                    {song.meta.displayName || song.meta.name}
-                  </span>
+      {/* Bottom Pure Black 3-Column Selector Bar */}
+      <footer className="relative z-10 grid h-[33vh] min-h-[210px] max-h-[290px] w-full shrink-0 grid-cols-1 md:grid-cols-3 items-start gap-4 bg-black px-6 sm:px-10 py-6">
+        {/* Left: TRACKS in #E55777 pink-red */}
+        <div className="flex flex-col items-center text-center">
+          <div className="fnf-pixel text-[clamp(1.25rem,2.2vw,1.9rem)] font-bold text-[#E55777] tracking-wider">
+            TRACKS
+          </div>
+          <div className="mt-4 flex flex-col gap-1">
+            {activeWeek.songs.length === 0 ? (
+              <span className="fnf-pixel text-sm text-[#E55777]/70 uppercase">NO TRACKS</span>
+            ) : (
+              activeWeek.songs.map((song) => (
+                <div
+                  key={song.id}
+                  className="fnf-pixel text-[clamp(0.95rem,1.8vw,1.5rem)] font-bold text-[#E55777] uppercase leading-tight"
+                >
+                  {song.meta.displayName || song.meta.name}
                 </div>
-                <span className="font-mono-tabular text-xs text-slate-400 shrink-0">
-                  {song.meta.bpm} BPM
-                </span>
-              </li>
-            ))}
-          </ul>
-
+              ))
+            )}
+          </div>
           {activeWeek.missingSongs && activeWeek.missingSongs.length > 0 && (
-            <p className="mt-3 text-xs text-amber-300">
-              Songs not yet in library: {activeWeek.missingSongs.join(', ')}
-            </p>
+            <div className="mt-2 font-mono text-[10px] text-amber-300/80">
+              Missing: {activeWeek.missingSongs.join(', ')}
+            </div>
           )}
         </div>
 
-        {/* Difficulty & Play Action */}
-        <div className="lg:col-span-5 flex flex-col justify-between rounded-xl border border-white/10 bg-[#161A24] p-6">
-          <div>
-            <p className="text-xs font-medium text-slate-400 mb-2.5">Difficulty</p>
-            <div className="flex flex-wrap gap-1.5 rounded-lg bg-[#0E1015] p-1">
-              {activeWeek.difficulties.map((diff) => {
-                const active = diff === effectiveDiff;
-                return (
-                  <button
-                    key={diff}
-                    disabled={bfHeyActive}
-                    onClick={() => {
-                      sharedAudioEngine.playMenuSfx('scroll');
-                      setSelectedDiff(diff);
+        {/* Center: Bold Outlined WEEK 1 / WEEK 2 Selector */}
+        <div className="flex flex-col items-center gap-3 overflow-y-auto max-h-full py-1">
+          {weeks.map((wk, idx) => {
+            const isSelected = idx === weekIdx;
+            return (
+              <button
+                key={wk.id}
+                type="button"
+                disabled={bfHeyActive}
+                onClick={() => {
+                  if (isSelected) {
+                    handleEnterWeek();
+                  } else {
+                    sharedAudioEngine.playMenuSfx('scroll');
+                    setWeekIdx(idx);
+                  }
+                }}
+                className={`cursor-pointer bg-transparent border-0 leading-none transition-transform duration-100 ${
+                  isSelected
+                    ? 'scale-105 text-[clamp(2.4rem,4.8vw,3.9rem)]'
+                    : 'opacity-45 hover:opacity-75 text-[clamp(2.1rem,4.2vw,3.4rem)]'
+                }`}
+                style={{
+                  fontFamily: '"Fredoka", "Barlow Condensed", sans-serif',
+                  fontWeight: 700,
+                  color: '#FFFFFF',
+                  WebkitTextStroke: '3px #FFFFFF',
+                  textShadow: '0 0 0 #000',
+                  filter: isSelected ? 'none' : 'brightness(0.72)',
+                }}
+              >
+                <span
+                  className="block"
+                  style={{
+                    color: '#000000',
+                    WebkitTextStroke: isSelected ? '8px #FFFFFF' : '6px rgba(255,255,255,0.65)',
+                    paintOrder: 'stroke fill',
+                  }}
+                >
+                  <span
+                    className="block"
+                    style={{
+                      color: isSelected ? '#FFFFFF' : '#777777',
+                      WebkitTextStroke: '2.5px #000000',
+                      paintOrder: 'stroke fill',
                     }}
-                    className={`flex-1 rounded-md px-3 py-2 text-xs font-semibold capitalize whitespace-nowrap transition-colors ${
-                      active
-                        ? 'bg-[#F5A623] text-[#0E1015]'
-                        : 'text-slate-300 hover:text-white'
-                    }`}
                   >
-                    {diff}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
+                    {wk.label}
+                  </span>
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Right: Cyan < > Arrows + Colored Outlined Difficulty */}
+        <div className="flex items-center justify-center gap-4 pt-3">
+          <button
+            type="button"
+            disabled={bfHeyActive || activeWeek.difficulties.length <= 1}
+            onClick={() => cycleDiff(-1)}
+            aria-label="Previous difficulty"
+            className="cursor-pointer bg-transparent border-0 p-1 transition-transform active:scale-90 disabled:opacity-35"
+          >
+            <svg width="36" height="52" viewBox="0 0 36 52" fill="none">
+              <path
+                d="M31 5L6 26L31 47V5Z"
+                fill="#000000"
+                stroke="#00E5FF"
+                strokeWidth="5"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </button>
 
           <button
-            disabled={activeWeek.songs.length === 0 || bfHeyActive}
+            type="button"
+            disabled={bfHeyActive || activeWeek.songs.length === 0}
             onClick={handleEnterWeek}
-            className="mt-6 flex w-full items-center justify-center gap-2 rounded-lg bg-[#F5A623] px-6 py-3.5 text-sm font-bold uppercase tracking-wide text-[#0E1015] hover:bg-[#FFB740] disabled:opacity-70 transition-colors"
+            className="min-w-[165px] sm:min-w-[200px] text-center cursor-pointer bg-transparent border-0 uppercase leading-none"
+            style={{
+              fontFamily: '"Fredoka", "Barlow Condensed", sans-serif',
+              fontWeight: 700,
+              fontSize: 'clamp(2.3rem, 4.4vw, 3.6rem)',
+              color: '#050505',
+              WebkitTextStroke: `7px ${diffColor}`,
+              paintOrder: 'stroke fill',
+              filter: `drop-shadow(0 0 6px ${diffColor}55)`,
+            }}
           >
-            <Play className="h-4 w-4" />
-            {bfHeyActive ? 'Starting...' : 'Play Week'}
+            {bfHeyActive ? 'HEY!' : effectiveDiff.toUpperCase()}
+          </button>
+
+          <button
+            type="button"
+            disabled={bfHeyActive || activeWeek.difficulties.length <= 1}
+            onClick={() => cycleDiff(1)}
+            aria-label="Next difficulty"
+            className="cursor-pointer bg-transparent border-0 p-1 transition-transform active:scale-90 disabled:opacity-35"
+          >
+            <svg width="36" height="52" viewBox="0 0 36 52" fill="none">
+              <path
+                d="M5 5L30 26L5 47V5Z"
+                fill="#000000"
+                stroke="#00E5FF"
+                strokeWidth="5"
+                strokeLinejoin="round"
+              />
+            </svg>
           </button>
         </div>
-      </div>
-
-      {/* Week quick switcher */}
-      {weeks.length > 1 && (
-        <div className="mt-7 flex flex-wrap gap-3">
-          {weeks.map((wk, idx) => (
-            <button
-              key={wk.id}
-              disabled={bfHeyActive}
-              onClick={() => {
-                sharedAudioEngine.playMenuSfx('scroll');
-                setWeekIdx(idx);
-              }}
-              className={`rounded-lg border px-4 py-2.5 text-left transition-colors ${
-                idx === weekIdx
-                  ? 'border-[#F5A623] bg-[#F5A623]/12 text-white'
-                  : 'border-white/10 bg-[#161A24] text-slate-300 hover:border-white/25'
-              }`}
-            >
-              <div className="text-sm font-semibold">{wk.title}</div>
-              <div className="text-xs text-slate-400">
-                {wk.songs.length} {wk.songs.length === 1 ? 'track' : 'tracks'}
-              </div>
-            </button>
-          ))}
-        </div>
-      )}
-    </main>
+      </footer>
+    </div>
   );
 }

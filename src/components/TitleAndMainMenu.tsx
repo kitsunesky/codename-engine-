@@ -1,18 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { FolderOpen, Play, Wrench } from 'lucide-react';
 import type { ScreenId } from '../types/codename';
+import type { RuntimeCharacterAsset } from '../types/codenameXml';
 import {
   MENU_BG_CYCLE_URLS,
   MENU_BG_YELLOW_URL,
   MENU_BUTTON_ASSETS,
   loadSparrowBundle,
 } from '../data/gameAssets';
+import { createCharacterAnimator } from '../engine/animateAtlasAnimator';
 import { sharedAudioEngine } from '../engine/audioEngine';
+import { CodenameCornerHud } from './CodenameCornerHud';
 import { SparrowSpriteCanvas } from './SparrowSpriteCanvas';
 
 interface MainMenuProps {
   mode: 'TITLE' | 'MAIN_MENU';
   modCount: number;
+  gfChar?: RuntimeCharacterAsset | null;
   onEnterMenu: () => void;
   onNavigate: (screen: ScreenId) => void;
   onQuickPlay: () => void;
@@ -20,19 +23,191 @@ interface MainMenuProps {
 
 type SpriteMenuId = keyof typeof MENU_BUTTON_ASSETS;
 
-const PRIMARY_MENU_ITEMS: { id: SpriteMenuId; label: string; desc: string }[] = [
-  { id: 'STORY_MODE', label: 'Story Mode', desc: 'Play built-in demo week and custom song sets' },
-  { id: 'FREEPLAY', label: 'Freeplay', desc: 'Pick any demo track or imported mod chart' },
-  { id: 'CREDITS', label: 'Credits', desc: 'Acknowledgements for engines, artwork, and formats' },
-  { id: 'OPTIONS', label: 'Options', desc: 'Scroll, audio stems, offsets, and keybinds' },
+// Exact vertical order from Codename Engine v1.0.1 screenshot:
+// Story Mode -> Freeplay -> Options -> Credits
+const PRIMARY_MENU_ITEMS: { id: SpriteMenuId; label: string; heightSelected: number; heightBasic: number }[] = [
+  { id: 'STORY_MODE', label: 'Story Mode', heightSelected: 108, heightBasic: 86 },
+  { id: 'FREEPLAY', label: 'Freeplay', heightSelected: 104, heightBasic: 82 },
+  { id: 'OPTIONS', label: 'Options', heightSelected: 104, heightBasic: 82 },
+  { id: 'CREDITS', label: 'Credits', heightSelected: 104, heightBasic: 82 },
 ];
+
+/** Animated GF on speakers rendered via the loaded Adobe Animate Atlas on the black Title Screen. */
+function TitleGfCanvas({ gfChar }: { gfChar?: RuntimeCharacterAsset | null }) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || !gfChar) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const animator = createCharacterAnimator(gfChar);
+    if (!animator) return;
+
+    animator.dance();
+    let rafId = 0;
+    let lastTime = 0;
+    let lastBeat = -1;
+    const beatMs = (60 / 102) * 1000;
+
+    const tick = (now: number) => {
+      const dt = lastTime === 0 ? 0.016 : Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
+      lastTime = now;
+
+      const beat = Math.floor(now / beatMs);
+      if (beat !== lastBeat) {
+        lastBeat = beat;
+        animator.dance();
+      }
+      animator.update(dt);
+
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const cw = canvas.clientWidth || 640;
+      const ch = canvas.clientHeight || 600;
+      if (canvas.width !== Math.round(cw * dpr) || canvas.height !== Math.round(ch * dpr)) {
+        canvas.width = Math.round(cw * dpr);
+        canvas.height = Math.round(ch * dpr);
+      }
+
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, cw, ch);
+
+      const refH = Math.max(120, animator.getReferenceHeight());
+      const scale = Math.min((ch * 0.92) / refH, (cw * 0.92) / refH);
+      animator.draw(ctx, cw * 0.52, ch * 0.99, {
+        scale,
+        flipX: false,
+      });
+
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [gfChar]);
+
+  return (
+    <canvas
+      ref={canvasRef}
+      aria-label="Girlfriend on speakers"
+      className="fnf-title-gf-glow h-[56vh] w-[52vw] max-h-[640px] max-w-[700px] min-h-[280px] min-w-[280px] select-none"
+    />
+  );
+}
+
+/** Stylized bold graffiti Friday Night Funkin' logo wordmark matching the black Title Screen reference. */
+function TitleLogoWordmark() {
+  return (
+    <div className="relative select-none" style={{ filter: 'drop-shadow(0 0 18px rgba(32,56,220,0.45))' }}>
+      <svg
+        viewBox="0 0 560 400"
+        className="w-[min(46vw,540px)] min-w-[260px] h-auto"
+        role="img"
+        aria-label="Friday Night Funkin'"
+      >
+        <defs>
+          <linearGradient id="fnfPinkTop" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="#FF79C6" />
+            <stop offset="100%" stopColor="#FF2E97" />
+          </linearGradient>
+        </defs>
+        {/* Outer electric blue graffiti splat halo */}
+        <g transform="rotate(-7 280 200)">
+          {/* Top line: FRIDAY NIGHT */}
+          <text
+            x="275"
+            y="138"
+            textAnchor="middle"
+            fontFamily="Fredoka, Barlow Condensed, sans-serif"
+            fontWeight="700"
+            fontSize="72"
+            letterSpacing="-2"
+            fill="url(#fnfPinkTop)"
+            stroke="#1D27D9"
+            strokeWidth="26"
+            strokeLinejoin="round"
+            paintOrder="stroke fill"
+          >
+            FRIDAY NIGHT
+          </text>
+          <text
+            x="275"
+            y="138"
+            textAnchor="middle"
+            fontFamily="Fredoka, Barlow Condensed, sans-serif"
+            fontWeight="700"
+            fontSize="72"
+            letterSpacing="-2"
+            fill="url(#fnfPinkTop)"
+            stroke="#000000"
+            strokeWidth="12"
+            strokeLinejoin="round"
+            paintOrder="stroke fill"
+          >
+            FRIDAY NIGHT
+          </text>
+
+          {/* Bottom line: FUNKIN' */}
+          <text
+            x="280"
+            y="292"
+            textAnchor="middle"
+            fontFamily="Fredoka, Barlow Condensed, sans-serif"
+            fontWeight="700"
+            fontSize="144"
+            letterSpacing="-4"
+            fill="#FFFFFF"
+            stroke="#1D27D9"
+            strokeWidth="38"
+            strokeLinejoin="round"
+            paintOrder="stroke fill"
+          >
+            FUNKIN&apos;
+          </text>
+          <text
+            x="280"
+            y="292"
+            textAnchor="middle"
+            fontFamily="Fredoka, Barlow Condensed, sans-serif"
+            fontWeight="700"
+            fontSize="144"
+            letterSpacing="-4"
+            fill="#FFFFFF"
+            stroke="#000000"
+            strokeWidth="18"
+            strokeLinejoin="round"
+            paintOrder="stroke fill"
+          >
+            FUNKIN&apos;
+          </text>
+          {/* Classic graffiti drips */}
+          <circle cx="110" cy="316" r="8" fill="#FFFFFF" stroke="#000000" strokeWidth="5" />
+          <path
+            d="M110 286 L110 315"
+            stroke="#FFFFFF"
+            strokeWidth="8"
+            strokeLinecap="round"
+          />
+          <circle cx="242" cy="322" r="6" fill="#FFFFFF" stroke="#000000" strokeWidth="4" />
+          <path
+            d="M242 290 L242 321"
+            stroke="#FFFFFF"
+            strokeWidth="6"
+            strokeLinecap="round"
+          />
+        </g>
+      </svg>
+    </div>
+  );
+}
 
 export function TitleAndMainMenu({
   mode,
   modCount,
+  gfChar,
   onEnterMenu,
   onNavigate,
-  onQuickPlay,
 }: MainMenuProps) {
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [activeBgUrl, setActiveBgUrl] = useState<string>(MENU_BG_YELLOW_URL);
@@ -73,6 +248,15 @@ export function TitleAndMainMenu({
       setIsConfirming(true);
       clearFlickerTimers();
 
+      if (mode === 'TITLE') {
+        flickerTimeoutRef.current = window.setTimeout(() => {
+          clearFlickerTimers();
+          setIsConfirming(false);
+          action();
+        }, 280);
+        return;
+      }
+
       const pickRandomOther = (current: string) => {
         const candidates = MENU_BG_CYCLE_URLS.filter((u) => u !== current);
         return candidates[Math.floor(Math.random() * candidates.length)] || MENU_BG_YELLOW_URL;
@@ -90,7 +274,7 @@ export function TitleAndMainMenu({
         action();
       }, 650);
     },
-    [clearFlickerTimers, isConfirming],
+    [clearFlickerTimers, isConfirming, mode],
   );
 
   useEffect(() => {
@@ -116,6 +300,12 @@ export function TitleAndMainMenu({
         e.preventDefault();
         const target = PRIMARY_MENU_ITEMS[selectedIndex].id;
         triggerMenuConfirm(() => onNavigate(target));
+      } else if (e.code === 'Tab') {
+        e.preventDefault();
+        triggerMenuConfirm(() => onNavigate('MODS'));
+      } else if (e.code === 'KeyE') {
+        e.preventDefault();
+        triggerMenuConfirm(() => onNavigate('EDITORS'));
       }
     };
 
@@ -123,159 +313,129 @@ export function TitleAndMainMenu({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isConfirming, mode, onEnterMenu, onNavigate, selectedIndex, triggerMenuConfirm]);
 
+  if (mode === 'TITLE') {
+    return (
+      <div
+        onClick={() => triggerMenuConfirm(onEnterMenu)}
+        className="relative h-screen w-full overflow-hidden bg-black cursor-pointer select-none"
+      >
+        <CodenameCornerHud />
+
+        {/* Flash overlay on confirm */}
+        {isConfirming && (
+          <div className="pointer-events-none fixed inset-0 z-40 bg-white/70 transition-opacity duration-200" />
+        )}
+
+        <div className="relative z-10 flex h-full w-full flex-col justify-between px-4 sm:px-8 pt-6 pb-7">
+          {/* Main Logo (left) + GF on speakers (right) */}
+          <div className="flex flex-1 items-center justify-between gap-4">
+            <div className="flex items-center justify-start pl-0 sm:pl-4">
+              <TitleLogoWordmark />
+            </div>
+            <div className="hidden md:flex items-end justify-end self-end -mb-12 pr-2">
+              <TitleGfCanvas gfChar={gfChar} />
+            </div>
+          </div>
+
+          {/* Bottom-center pixel Press Enter to Begin */}
+          <div className="relative z-20 flex justify-center">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                triggerMenuConfirm(onEnterMenu);
+              }}
+              className="fnf-pixel fnf-enter-pulse fnf-mono-hud text-[clamp(1.25rem,3.4vw,2.6rem)] font-bold tracking-[0.06em] text-white bg-transparent border-0 cursor-pointer"
+            >
+              Press Enter to Begin
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
-    <div className="relative min-h-screen w-full overflow-hidden bg-[#0E1015]">
-      {/* Authentic FNF Menu Background (cycles yellow/blue/magenta randomly at 0.10s on click) */}
+    <div className="relative h-screen w-full overflow-hidden bg-[#F9CF51] select-none">
+      {/* Authentic full-bleed FNF bright yellow Menu Background (flickers yellow/blue/magenta randomly at 0.10s on click) */}
       <img
         src={activeBgUrl}
         alt="Menu background"
         className="absolute inset-0 h-full w-full object-cover object-center select-none"
       />
-      {/* Light contrast scrim so the bright yellow/blue/magenta artwork AND black basic button text stay ultra-legible */}
-      <div
-        className={
-          mode === 'TITLE'
-            ? 'absolute inset-0 bg-gradient-to-r from-[#0B0D12]/80 via-[#0B0D12]/48 to-[#0B0D12]/28'
-            : 'absolute inset-0 bg-gradient-to-r from-white/10 via-transparent to-[#0B0D12]/55'
-        }
-      />
-      <div className="absolute inset-0 bg-gradient-to-t from-[#0B0D12]/62 via-transparent to-[#0B0D12]/28" />
 
-      {mode === 'TITLE' ? (
-        <div className="relative z-10 flex min-h-screen flex-col items-center justify-center px-6 text-center">
-          <p className="text-sm font-semibold tracking-wide text-[#F5A623] drop-shadow-[0_2px_4px_rgba(0,0,0,0.9)]">
-            Friday Night Funkin&apos; Web Runtime
-          </p>
-          <h1 className="mt-2 font-display italic text-[clamp(3.6rem,9vw,7.5rem)] font-extrabold uppercase leading-[0.88] tracking-tight text-white drop-shadow-[0_10px_0_rgba(0,0,0,0.72)] text-balance">
-            Codename Engine
-          </h1>
-          <p className="mt-5 max-w-xl text-base text-slate-100 drop-shadow-[0_2px_6px_rgba(0,0,0,0.85)]">
-            Play built-in demo charts right in the browser, tune timing and controls, and import native Codename Engine mod packages.
-          </p>
+      <CodenameCornerHud />
 
-          <div className="mt-10 flex flex-wrap items-center justify-center gap-4">
+      {/* Centered Vertical Stack of 4 Sparrow Sprite Buttons */}
+      <div className="relative z-10 flex h-full w-full flex-col items-center justify-center gap-1 sm:gap-2 px-4 py-8">
+        {PRIMARY_MENU_ITEMS.map((item, idx) => {
+          const isSelected = idx === selectedIndex;
+          const sprite = MENU_BUTTON_ASSETS[item.id];
+          return (
             <button
-              onClick={() => triggerMenuConfirm(onEnterMenu)}
-              className="rounded-lg bg-[#F5A623] px-9 py-4 font-display italic text-2xl font-extrabold uppercase tracking-wider text-[#0E1015] shadow-[0_6px_0_#A6690B] hover:bg-[#FFB740] active:translate-y-0.5 active:shadow-[0_4px_0_#A6690B] transition-all whitespace-nowrap shrink-0"
+              key={item.id}
+              type="button"
+              aria-label={item.label}
+              onMouseEnter={() => {
+                if (!isConfirming && idx !== selectedIndex) {
+                  setSelectedIndex(idx);
+                  sharedAudioEngine.playMenuSfx('scroll');
+                }
+              }}
+              onFocus={() => {
+                if (!isConfirming && idx !== selectedIndex) {
+                  setSelectedIndex(idx);
+                  sharedAudioEngine.playMenuSfx('scroll');
+                }
+              }}
+              onClick={() => triggerMenuConfirm(() => onNavigate(item.id))}
+              className="group relative flex items-center justify-center cursor-pointer focus:outline-none transition-transform duration-100"
+              style={{
+                transform: isSelected ? 'scale(1.06)' : 'scale(0.96)',
+              }}
             >
-              Press Enter to Start
+              <SparrowSpriteCanvas
+                imageUrl={sprite.imageUrl}
+                xmlUrl={sprite.xmlUrl}
+                prefix={isSelected ? sprite.whitePrefix : sprite.basicPrefix}
+                fps={24}
+                loop
+                height={isSelected ? item.heightSelected : item.heightBasic}
+                align="center"
+                padRatio={0.08}
+                ariaLabel={item.label}
+                className={`max-w-[88vw] h-auto ${isSelected ? '' : 'fnf-menu-basic-halo'}`}
+              />
             </button>
-            <button
-              onClick={() => triggerMenuConfirm(onQuickPlay)}
-              className="flex items-center gap-2 rounded-lg border border-white/30 bg-black/55 px-6 py-4 text-sm font-semibold text-white backdrop-blur-sm hover:bg-black/75 transition-colors whitespace-nowrap shrink-0"
-            >
-              <Play className="h-4 w-4 text-[#F5A623]" />
-              Quick Play Demo
-            </button>
-          </div>
-          <p className="mt-8 text-xs text-slate-200 drop-shadow-[0_1px_4px_rgba(0,0,0,0.9)]">
-            Arrow keys or WASD to navigate · Enter to confirm
-          </p>
+          );
+        })}
+      </div>
+
+      {/* Bottom-left Codename Engine version + [TAB] Open Mods menu */}
+      <div className="fixed bottom-2.5 left-3 z-20 flex flex-col items-start gap-0.5 text-[12px] sm:text-[13px] font-bold leading-snug fnf-mono-hud">
+        <div>Codename Engine v1.0.1</div>
+        <div>
+          Web Runtime{modCount > 0 ? ` (${modCount} ${modCount === 1 ? 'mod' : 'mods'})` : ''}
         </div>
-      ) : (
-        <div className="relative z-10 flex min-h-screen flex-col justify-between px-6 py-8 md:px-14 md:py-10">
-          <div className="flex items-center justify-between gap-4">
-            <div className="font-display italic text-3xl font-extrabold uppercase tracking-wide text-white drop-shadow-[0_3px_0_rgba(0,0,0,0.85)]">
-              Codename Web
-            </div>
-            <div className="flex items-center gap-2 text-xs font-medium text-white drop-shadow-[0_1px_4px_rgba(0,0,0,0.95)]">
-              <span>2 Demo Tracks</span>
-              <span aria-hidden="true" className="text-slate-300">·</span>
-              <span>{modCount} Imported {modCount === 1 ? 'Mod' : 'Mods'}</span>
-            </div>
-          </div>
+        <button
+          type="button"
+          onClick={() => triggerMenuConfirm(() => onNavigate('MODS'))}
+          className="text-left fnf-mono-hud hover:text-[#FFE066] cursor-pointer transition-colors"
+        >
+          [TAB] Open Mods menu
+        </button>
+      </div>
 
-          {/* Authentic FNF Sparrow Sprite Menu Buttons + slim Mods/Editors actions */}
-          <div className="my-auto grid grid-cols-1 lg:grid-cols-12 gap-8 items-center py-6">
-            <div className="lg:col-span-7 flex flex-col items-center lg:items-start gap-2">
-              {PRIMARY_MENU_ITEMS.map((item, idx) => {
-                const isSelected = idx === selectedIndex;
-                const sprite = MENU_BUTTON_ASSETS[item.id];
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    aria-label={item.label}
-                    onMouseEnter={() => {
-                      if (!isConfirming && idx !== selectedIndex) {
-                        setSelectedIndex(idx);
-                        sharedAudioEngine.playMenuSfx('scroll');
-                      }
-                    }}
-                    onFocus={() => {
-                      if (!isConfirming && idx !== selectedIndex) {
-                        setSelectedIndex(idx);
-                        sharedAudioEngine.playMenuSfx('scroll');
-                      }
-                    }}
-                    onClick={() => triggerMenuConfirm(() => onNavigate(item.id))}
-                    className="group relative flex items-center justify-center lg:justify-start cursor-pointer focus:outline-none transition-transform duration-150"
-                    style={{
-                      transform: isSelected ? 'translateX(14px) scale(1.04)' : 'translateX(0) scale(1)',
-                    }}
-                  >
-                    <SparrowSpriteCanvas
-                      imageUrl={sprite.imageUrl}
-                      xmlUrl={sprite.xmlUrl}
-                      prefix={isSelected ? sprite.whitePrefix : sprite.basicPrefix}
-                      fps={24}
-                      loop
-                      height={isSelected ? 82 : 66}
-                      align="left"
-                      padRatio={0.08}
-                      ariaLabel={item.label}
-                      className="max-w-full h-auto drop-shadow-[0_4px_10px_rgba(0,0,0,0.28)]"
-                    />
-                  </button>
-                );
-              })}
-
-              {/* Keep Mods & Editors directly reachable from Main Menu */}
-              <div className="mt-5 flex flex-wrap items-center justify-center lg:justify-start gap-3">
-                <button
-                  type="button"
-                  onClick={() => triggerMenuConfirm(() => onNavigate('MODS'))}
-                  className="inline-flex items-center gap-2 rounded-lg border-2 border-black bg-white/90 px-5 py-2.5 font-display italic text-lg font-extrabold uppercase tracking-wide text-black shadow-[0_4px_0_rgba(0,0,0,0.85)] hover:bg-[#FDE68A] active:translate-y-0.5 transition-all whitespace-nowrap shrink-0"
-                >
-                  <FolderOpen className="h-4 w-4" />
-                  Mods
-                </button>
-                <button
-                  type="button"
-                  onClick={() => triggerMenuConfirm(() => onNavigate('EDITORS'))}
-                  className="inline-flex items-center gap-2 rounded-lg border-2 border-black bg-white/90 px-5 py-2.5 font-display italic text-lg font-extrabold uppercase tracking-wide text-black shadow-[0_4px_0_rgba(0,0,0,0.85)] hover:bg-[#FDE68A] active:translate-y-0.5 transition-all whitespace-nowrap shrink-0"
-                >
-                  <Wrench className="h-4 w-4" />
-                  Editors
-                </button>
-              </div>
-            </div>
-
-            <div className="lg:col-span-5 flex flex-col items-center lg:items-end text-center lg:text-right">
-              <div className="max-w-sm rounded-xl border border-white/15 bg-black/48 p-6 backdrop-blur-sm">
-                <p className="font-display italic text-3xl font-extrabold uppercase text-[#F5A623] drop-shadow-[0_2px_4px_rgba(0,0,0,0.9)]">
-                  {PRIMARY_MENU_ITEMS[selectedIndex].label}
-                </p>
-                <p className="mt-2 text-sm text-white leading-relaxed drop-shadow-[0_2px_4px_rgba(0,0,0,0.9)]">
-                  {PRIMARY_MENU_ITEMS[selectedIndex].desc}
-                </p>
-                <button
-                  onClick={() => triggerMenuConfirm(onQuickPlay)}
-                  className="mt-5 inline-flex items-center gap-2 rounded-md border border-white/30 bg-[#F5A623] px-5 py-2.5 text-sm font-bold text-[#0E1015] hover:bg-[#FFB740] transition-colors whitespace-nowrap shrink-0"
-                >
-                  <Play className="h-4 w-4" />
-                  Launch Neon Alley Demo
-                </button>
-              </div>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-4 text-xs text-slate-100 drop-shadow-[0_1px_4px_rgba(0,0,0,0.95)]">
-            <span>↑ ↓ or W S to move · Enter to select</span>
-            <span>Default keys: Arrow Keys / WASD · Esc to pause · R to restart</span>
-          </div>
-        </div>
-      )}
+      {/* Subtle Bottom-right Editors shortcut */}
+      <div className="fixed bottom-2.5 right-3 z-20 flex flex-col items-end gap-0.5 text-[12px] sm:text-[13px] font-bold leading-snug fnf-mono-hud">
+        <button
+          type="button"
+          onClick={() => triggerMenuConfirm(() => onNavigate('EDITORS'))}
+          className="text-right fnf-mono-hud hover:text-[#FFE066] cursor-pointer transition-colors"
+        >
+          [E] Editors
+        </button>
+      </div>
     </div>
   );
 }

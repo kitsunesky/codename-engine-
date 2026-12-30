@@ -74,6 +74,36 @@ export const STORY_CHAR_ASSETS = {
   },
 } as const;
 
+export const BF_DEAD_ASSETS = {
+  imageUrl: '/assets/aistudio/bf-dead_7cc39e3b.png',
+  xmlUrl: '/assets/aistudio/bf-dead_c2f1697d.xml',
+  diesPrefix: 'BF dies',
+  loopPrefix: 'BF Dead Loop',
+  confirmPrefix: 'BF Dead confirm',
+} as const;
+
+export const EVENT_ICON_URLS: Record<string, string> = {
+  'Add Camera Zoom': '/assets/aistudio/Add_Camera_Zoom_d5c9d860.png',
+  'Alt Animation Toggle': '/assets/aistudio/Alt_Animation_Toggle_73feac29.png',
+  'BPM Change': '/assets/aistudio/BPM_Change_61ccf2e5.png',
+  'BPM Change Start': '/assets/aistudio/BPM_Change_Start_f5382b54.png',
+  'Camera Bop': '/assets/aistudio/Camera_Bop_c83f5fdf.png',
+  'Camera Flash': '/assets/aistudio/Camera_Flash_be2583dd.png',
+  'Camera Modulo Change': '/assets/aistudio/Camera_Modulo_Change_ccb7aa6c.png',
+  'Camera Movement': '/assets/aistudio/Camera_Movement_0b51c7bf.png',
+  'Camera Position': '/assets/aistudio/Camera_Position_3132f5ca.png',
+  'Camera Zoom': '/assets/aistudio/Camera_Zoom_5c9fcf2a.png',
+  'HScript Call': '/assets/aistudio/HScript_Call_e782e8f8.png',
+  'Play Animation': '/assets/aistudio/Play_Animation_5d50fc3d.png',
+  'Scroll Speed Change': '/assets/aistudio/Scroll_Speed_Change_5b90bc9a.png',
+  'Time Signature Change': '/assets/aistudio/Time_Signature_Change_69721ea8.png',
+  Unknown: '/assets/aistudio/Unknown_7c25fdf8.png',
+};
+
+export function getEventIconUrl(eventName: string): string {
+  return EVENT_ICON_URLS[eventName] || EVENT_ICON_URLS.Unknown;
+}
+
 export const RATING_IMAGE_URLS = {
   sick: '/assets/aistudio/sick_9396baa5.png',
   good: '/assets/aistudio/good_c531fc77.png',

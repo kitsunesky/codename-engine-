@@ -22,7 +22,7 @@ import { TopBar } from './components/TopBar';
 import { StoryModeView } from './components/StoryModeView';
 import { FreeplayView } from './components/FreeplayView';
 import { ModImporterView } from './components/ModImporterView';
-import { OptionsView } from './components/OptionsView';
+import { OptionsView, type OptionsCategory } from './components/OptionsView';
 import { CreditsView } from './components/CreditsView';
 import { EditorsStubView } from './components/EditorsStubView';
 import type { EditorDraftState } from './components/ChartEditorView';
@@ -52,6 +52,7 @@ export function App() {
 
   const [activeSession, setActiveSession] = useState<PlaySessionConfig | null>(null);
   const [optionsReturnToGame, setOptionsReturnToGame] = useState(false);
+  const [optionsInitialCategory, setOptionsInitialCategory] = useState<OptionsCategory | null>(null);
   const [editorDraft, setEditorDraft] = useState<EditorDraftState | null>(null);
 
   // Apply options to audio engine
@@ -263,9 +264,11 @@ export function App() {
       <TitleAndMainMenu
         mode={screen}
         modCount={importedMods.length}
+        gfChar={activeGfChar}
         onEnterMenu={() => setScreen('MAIN_MENU')}
         onNavigate={(next) => {
           setOptionsReturnToGame(false);
+          setOptionsInitialCategory(null);
           setScreen(next);
         }}
         onQuickPlay={handleQuickPlay}
@@ -287,13 +290,66 @@ export function App() {
           setActiveSession(null);
           setScreen(target);
         }}
-        onOpenOptions={() => {
+        onOpenOptions={(category) => {
           sharedAudioEngine.stop();
+          setOptionsInitialCategory(category || null);
           setOptionsReturnToGame(true);
           setScreen('OPTIONS');
         }}
         onNextWeekSong={hasNextWeekSong ? handleNextWeekSong : undefined}
         onScoreSaved={() => setScores(loadScores())}
+      />
+    );
+  }
+
+  if (screen === 'STORY_MODE') {
+    return (
+      <StoryModeView
+        songs={allSongs}
+        xmlWeeks={xmlWeeks}
+        scores={scores}
+        onPlayWeek={handlePlayWeek}
+        onBack={() => setScreen('MAIN_MENU')}
+      />
+    );
+  }
+
+  if (screen === 'FREEPLAY') {
+    return (
+      <FreeplayView
+        songs={allSongs}
+        scores={scores}
+        options={options}
+        onToggleOpponentMode={() =>
+          handleOptionsChange({ ...options, opponentMode: !options.opponentMode })
+        }
+        onPlaySong={(song, diff) => launchSong(song, diff, 'FREEPLAY')}
+        onDeleteMod={handleDeleteMod}
+        onBack={() => setScreen('MAIN_MENU')}
+      />
+    );
+  }
+
+  if (screen === 'CREDITS') {
+    return <CreditsView onBack={() => setScreen('MAIN_MENU')} />;
+  }
+
+  if (screen === 'OPTIONS') {
+    return (
+      <OptionsView
+        options={options}
+        initialCategory={optionsInitialCategory}
+        onChange={handleOptionsChange}
+        returnLabel={optionsReturnToGame && activeSession ? 'Return to Game' : 'Main Menu'}
+        onBack={() => {
+          setOptionsInitialCategory(null);
+          if (optionsReturnToGame && activeSession) {
+            setOptionsReturnToGame(false);
+            setScreen('PLAYING');
+          } else {
+            setScreen('MAIN_MENU');
+          }
+        }}
       />
     );
   }
@@ -304,31 +360,11 @@ export function App() {
         activeScreen={screen}
         onNavigate={(next) => {
           setOptionsReturnToGame(false);
+          setOptionsInitialCategory(null);
           setScreen(next);
         }}
         onQuickPlay={handleQuickPlay}
       />
-
-      {screen === 'STORY_MODE' && (
-        <StoryModeView
-          songs={allSongs}
-          xmlWeeks={xmlWeeks}
-          onPlayWeek={handlePlayWeek}
-        />
-      )}
-
-      {screen === 'FREEPLAY' && (
-        <FreeplayView
-          songs={allSongs}
-          scores={scores}
-          options={options}
-          onToggleOpponentMode={() =>
-            handleOptionsChange({ ...options, opponentMode: !options.opponentMode })
-          }
-          onPlaySong={(song, diff) => launchSong(song, diff, 'FREEPLAY')}
-          onDeleteMod={handleDeleteMod}
-        />
-      )}
 
       {screen === 'MODS' && (
         <ModImporterView
@@ -350,25 +386,6 @@ export function App() {
           onAssignStage={setActiveStageId}
           onAssetsChanged={hydrateXmlAssets}
           onZipImported={hydrateAllLibrary}
-        />
-      )}
-
-      {screen === 'CREDITS' && (
-        <CreditsView onBack={() => setScreen('MAIN_MENU')} />
-      )}
-
-      {screen === 'OPTIONS' && (
-        <OptionsView
-          options={options}
-          onChange={handleOptionsChange}
-          onBack={
-            optionsReturnToGame && activeSession
-              ? () => {
-                  setOptionsReturnToGame(false);
-                  setScreen('PLAYING');
-                }
-              : undefined
-          }
         />
       )}
 

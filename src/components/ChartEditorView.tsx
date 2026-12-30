@@ -12,7 +12,6 @@ import {
   Copy,
   Eye,
   X,
-  Zap,
   Volume2,
 } from 'lucide-react';
 import {
@@ -24,6 +23,7 @@ import {
   type LaneDirection,
   type SongEntry,
 } from '../types/codename';
+import { EVENT_ICON_URLS, getEventIconUrl } from '../data/gameAssets';
 import { sharedAudioEngine } from '../engine/audioEngine';
 import { formatTimeMs } from '../engine/rhythmCore';
 
@@ -48,18 +48,36 @@ interface SelectedNoteRef {
 
 const EVENT_PRESETS = [
   { name: 'Camera Movement', defaultParams: [1], label: 'Camera Movement' },
-  { name: 'BPM Change', defaultParams: [128], label: 'BPM Change' },
+  { name: 'Camera Position', defaultParams: [0, 0], label: 'Camera Position' },
+  { name: 'Camera Zoom', defaultParams: [1.05, 4, 'CLASSIC', 'InOut', 'direct'], label: 'Camera Zoom' },
   { name: 'Add Camera Zoom', defaultParams: [0.04, 0.03], label: 'Add Camera Zoom' },
-  { name: 'Play Animation', defaultParams: [0, 'hey', true], label: 'Play Animation' },
+  { name: 'Camera Bop', defaultParams: [1.0], label: 'Camera Bop' },
+  { name: 'Camera Modulo Change', defaultParams: [4, 1], label: 'Camera Modulo Change' },
+  { name: 'Camera Flash', defaultParams: [true, '#FFFFFF', 16], label: 'Camera Flash' },
+  { name: 'BPM Change', defaultParams: [128], label: 'BPM Change' },
+  { name: 'BPM Change Start', defaultParams: [120], label: 'BPM Change Start' },
+  { name: 'Time Signature Change', defaultParams: [4, 4], label: 'Time Signature Change' },
   { name: 'Scroll Speed Change', defaultParams: [3.0, 2], label: 'Scroll Speed Change' },
+  { name: 'Play Animation', defaultParams: [0, 'hey', true], label: 'Play Animation' },
+  { name: 'Alt Animation Toggle', defaultParams: [0, true], label: 'Alt Animation Toggle' },
+  { name: 'HScript Call', defaultParams: ['myFunc', ''], label: 'HScript Call' },
 ] as const;
 
 const EVENT_COLORS: Record<string, string> = {
   'Camera Movement': '#00C8E6',
-  'BPM Change': '#F5A623',
+  'Camera Position': '#38BDF8',
+  'Camera Zoom': '#22D3EE',
   'Add Camera Zoom': '#12E25A',
+  'Camera Bop': '#FACC15',
+  'Camera Modulo Change': '#FB923C',
+  'Camera Flash': '#F87171',
+  'BPM Change': '#F5A623',
+  'BPM Change Start': '#60A5FA',
+  'Time Signature Change': '#A3E635',
+  'Scroll Speed Change': '#2DD4BF',
   'Play Animation': '#E879F9',
-  'Scroll Speed Change': '#F9393F',
+  'Alt Animation Toggle': '#C084FC',
+  'HScript Call': '#94A3B8',
 };
 
 function cloneChart(c: CodenameChart): CodenameChart {
@@ -214,6 +232,7 @@ export function ChartEditorView({
   const lastSoundTimeRef = useRef(-1);
   const selectedNoteRef = useRef<SelectedNoteRef | null>(null);
   const selectedEventRef = useRef<number | null>(null);
+  const eventIconsRef = useRef<Record<string, HTMLImageElement>>({});
 
   isPlayingRef.current = isPlaying;
   playheadRef.current = playheadMs;
@@ -221,6 +240,17 @@ export function ChartEditorView({
   metaRef.current = meta;
   selectedNoteRef.current = selectedNote;
   selectedEventRef.current = selectedEventIdx;
+
+  // Preload all 15 Codename Engine event icon PNGs for canvas drawing
+  useEffect(() => {
+    for (const [name, url] of Object.entries(EVENT_ICON_URLS)) {
+      const img = new Image();
+      img.onload = () => {
+        eventIconsRef.current[name] = img;
+      };
+      img.src = url;
+    }
+  }, []);
 
   // Keep parent draft synchronized so Live Playtest -> Back to Editor keeps edits
   useEffect(() => {
@@ -626,15 +656,28 @@ export function ChartEditorView({
         ctx.stroke();
         ctx.restore();
 
-        // Diamond flag marker
+        // Event icon badge (crisp light backing so black-outline icons stay clear)
+        const iconImg = eventIconsRef.current[ev.name] || eventIconsRef.current.Unknown;
+        const badgeSize = Math.min(28, Math.max(22, colW * 0.58));
         ctx.save();
-        ctx.translate(cx, ey);
-        ctx.rotate(Math.PI / 4);
-        ctx.fillStyle = color;
-        ctx.strokeStyle = isSel ? '#FFFFFF' : '#0B0D12';
-        ctx.lineWidth = isSel ? 2.5 : 1.8;
-        ctx.fillRect(-9, -9, 18, 18);
-        ctx.strokeRect(-9, -9, 18, 18);
+        ctx.fillStyle = isSel ? '#FFFFFF' : '#E2E8F0';
+        ctx.strokeStyle = isSel ? '#F5A623' : color;
+        ctx.lineWidth = isSel ? 2.5 : 1.5;
+        ctx.beginPath();
+        ctx.roundRect(cx - badgeSize / 2, ey - badgeSize / 2, badgeSize, badgeSize, 5);
+        ctx.fill();
+        ctx.stroke();
+
+        if (iconImg && iconImg.complete && iconImg.naturalWidth > 0) {
+          ctx.imageSmoothingEnabled = false;
+          const iconSize = badgeSize - 6;
+          ctx.drawImage(iconImg, cx - iconSize / 2, ey - iconSize / 2, iconSize, iconSize);
+        } else {
+          ctx.translate(cx, ey);
+          ctx.rotate(Math.PI / 4);
+          ctx.fillStyle = color;
+          ctx.fillRect(-6, -6, 12, 12);
+        }
         ctx.restore();
       });
 
@@ -1201,28 +1244,37 @@ export function ChartEditorView({
                 <div className="rounded-lg border border-white/10 bg-[#0E1015] p-3.5 space-y-3">
                   <div>
                     <label className="text-[11px] text-slate-400">Event Type</label>
-                    <select
-                      value={selectedEventObj.name}
-                      onChange={(e) => {
-                        const preset = EVENT_PRESETS.find((p) => p.name === e.target.value);
-                        mutateChart((d) => {
-                          const ev = d.events?.[selectedEventIdx];
-                          if (!ev) return;
-                          ev.name = e.target.value;
-                          if (preset) ev.params = [...preset.defaultParams];
-                        });
-                      }}
-                      className="mt-1 w-full rounded border border-white/10 bg-[#151822] px-2.5 py-1.5 text-xs text-white"
-                    >
-                      {EVENT_PRESETS.map((p) => (
-                        <option key={p.name} value={p.name}>
-                          {p.label}
-                        </option>
-                      ))}
-                      {!EVENT_PRESETS.some((p) => p.name === selectedEventObj.name) && (
-                        <option value={selectedEventObj.name}>{selectedEventObj.name}</option>
-                      )}
-                    </select>
+                    <div className="mt-1 flex items-center gap-2">
+                      <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded border border-white/25 bg-slate-200">
+                        <img
+                          src={getEventIconUrl(selectedEventObj.name)}
+                          alt={selectedEventObj.name}
+                          className="h-5 w-5 [image-rendering:pixelated]"
+                        />
+                      </div>
+                      <select
+                        value={selectedEventObj.name}
+                        onChange={(e) => {
+                          const preset = EVENT_PRESETS.find((p) => p.name === e.target.value);
+                          mutateChart((d) => {
+                            const ev = d.events?.[selectedEventIdx];
+                            if (!ev) return;
+                            ev.name = e.target.value;
+                            if (preset) ev.params = [...preset.defaultParams];
+                          });
+                        }}
+                        className="flex-1 rounded border border-white/10 bg-[#151822] px-2.5 py-1.5 text-xs text-white"
+                      >
+                        {EVENT_PRESETS.map((p) => (
+                          <option key={p.name} value={p.name}>
+                            {p.label}
+                          </option>
+                        ))}
+                        {!EVENT_PRESETS.some((p) => p.name === selectedEventObj.name) && (
+                          <option value={selectedEventObj.name}>{selectedEventObj.name}</option>
+                        )}
+                      </select>
+                    </div>
                   </div>
 
                   <div>
@@ -1322,6 +1374,44 @@ export function ChartEditorView({
                 </p>
               )}
 
+              {/* Quick Event Icon Picker Strip */}
+              <div>
+                <p className="text-[11px] text-slate-400 mb-2">Quick Add Event at Playhead</p>
+                <div className="grid grid-cols-7 gap-1.5">
+                  {EVENT_PRESETS.map((preset) => (
+                    <button
+                      key={preset.name}
+                      type="button"
+                      title={preset.label}
+                      aria-label={`Add ${preset.label}`}
+                      onClick={() => {
+                        const ev: CodenameEvent = {
+                          name: preset.name,
+                          time: Math.round(playheadMs),
+                          params: [...preset.defaultParams],
+                        };
+                        let idx = 0;
+                        mutateChart((d) => {
+                          if (!d.events) d.events = [];
+                          d.events.push(ev);
+                          d.events.sort((a, b) => a.time - b.time);
+                          idx = d.events.findIndex((x) => x.time === ev.time && x.name === ev.name);
+                        });
+                        setSelectedEventIdx(Math.max(0, idx));
+                        setSelectedNote(null);
+                      }}
+                      className="flex h-9 items-center justify-center rounded-md border border-black/40 bg-slate-200/95 hover:border-[#F5A623] hover:bg-white transition-colors"
+                    >
+                      <img
+                        src={getEventIconUrl(preset.name)}
+                        alt={preset.label}
+                        className="h-5 w-5 [image-rendering:pixelated]"
+                      />
+                    </button>
+                  ))}
+                </div>
+              </div>
+
               <div className="max-h-56 overflow-y-auto divide-y divide-white/6 rounded-lg border border-white/8 bg-[#0E1015]">
                 {(chart.events || []).length === 0 ? (
                   <div className="p-4 text-center text-xs text-slate-500">No events yet.</div>
@@ -1340,10 +1430,13 @@ export function ChartEditorView({
                       }`}
                     >
                       <span className="flex items-center gap-2 min-w-0 truncate">
-                        <Zap
-                          className="h-3 w-3 shrink-0"
-                          style={{ color: EVENT_COLORS[ev.name] || '#F5A623' }}
-                        />
+                        <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded bg-slate-200">
+                          <img
+                            src={getEventIconUrl(ev.name)}
+                            alt=""
+                            className="h-3.5 w-3.5 [image-rendering:pixelated]"
+                          />
+                        </span>
                         <span className="truncate">{ev.name}</span>
                       </span>
                       <span className="font-mono-tabular text-[11px] text-slate-500 shrink-0 ml-2">

@@ -81,8 +81,87 @@
   animation: slideInMenu 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
+/* Authentic Codename Engine / FNF bold white-filled black-outlined alphabet typography */
+.fnf-alphabet {
+  font-family: "Fredoka", "Barlow Condensed", ui-sans-serif, system-ui, sans-serif;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: #ffffff;
+  -webkit-text-stroke: 4px #000000;
+  paint-order: stroke fill;
+  text-shadow: 0 3px 0 #000000;
+}
+
+.fnf-alphabet-sm {
+  font-family: "Fredoka", "Barlow Condensed", ui-sans-serif, system-ui, sans-serif;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: #ffffff;
+  -webkit-text-stroke: 2.5px #000000;
+  paint-order: stroke fill;
+  text-shadow: 0 2px 0 #000000;
+}
+
+.fnf-alphabet-dim {
+  font-family: "Fredoka", "Barlow Condensed", ui-sans-serif, system-ui, sans-serif;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: rgba(255, 255, 255, 0.45);
+  -webkit-text-stroke: 3.5px rgba(0, 0, 0, 0.72);
+  paint-order: stroke fill;
+}
+
+/* Classic FNF VCR/Pixel monospace style for WEEK SCORE, TRACKS, and Press Enter */
+.fnf-pixel {
+  font-family: "Silkscreen", "JetBrains Mono", ui-monospace, monospace;
+  letter-spacing: 0.04em;
+}
+
+/* Crisp black-outlined monospace HUD text (Codename bottom-left, top-right, gameplay score bar) */
+.fnf-mono-hud {
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  color: #ffffff;
+  text-shadow:
+    -1.5px -1.5px 0 #000,
+     1.5px -1.5px 0 #000,
+    -1.5px  1.5px 0 #000,
+     1.5px  1.5px 0 #000,
+     0px    2px   0 #000;
+}
+
+/* Thick white outer halo around unselected black Sparrow menu sprites on yellow menuBG */
+.fnf-menu-basic-halo {
+  filter:
+    drop-shadow(3px 0 0 #ffffff)
+    drop-shadow(-3px 0 0 #ffffff)
+    drop-shadow(0 3px 0 #ffffff)
+    drop-shadow(0 -3px 0 #ffffff)
+    drop-shadow(2px 2px 0 #ffffff)
+    drop-shadow(-2px 2px 0 #ffffff)
+    drop-shadow(2px -2px 0 #ffffff)
+    drop-shadow(-2px -2px 0 #ffffff);
+}
+
+/* Subtle pulsing glow for Press Enter to Begin */
+@keyframes fnfEnterPulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.72; }
+}
+
+.fnf-enter-pulse {
+  animation: fnfEnterPulse 2.2s ease-in-out infinite;
+}
+
+/* Subtle chromatic edge glow for GF on the Title Screen */
+.fnf-title-gf-glow {
+  filter:
+    drop-shadow(-6px 0 0 rgba(59, 89, 255, 0.85))
+    drop-shadow(6px 0 0 rgba(255, 65, 165, 0.85));
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .animate-menu-in {
+  .animate-menu-in,
+  .fnf-enter-pulse {
     animation: none;
   }
 }

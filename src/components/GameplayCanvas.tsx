@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Pause, Play, RotateCcw, Settings, LogOut, ArrowRight, Volume2 } from 'lucide-react';
+import { Pause, RotateCcw, ArrowRight, Volume2 } from 'lucide-react';
 import {
   LANE_COLORS,
   formatKeyCode,
@@ -20,7 +20,6 @@ import {
   createInitialStats,
   evaluateTiming,
   formatScore,
-  formatTimeMs,
 } from '../engine/rhythmCore';
 import { saveScoreIfBest } from '../engine/storage';
 import {
@@ -28,15 +27,19 @@ import {
   type CharacterAnimatorLike,
 } from '../engine/animateAtlasAnimator';
 import {
+  BF_DEAD_ASSETS,
   COUNTDOWN_IMAGES,
   HEALTH_BAR_IMG_URL,
   LOADING_FUNKAY_URL,
   loadDefaultNoteskin,
   loadNoteSplashes,
   loadRatingSprites,
+  loadSparrowBundle,
   type LoadedNoteskin,
   type LoadedRatingSprites,
 } from '../data/gameAssets';
+import { CodenameCornerHud } from './CodenameCornerHud';
+import { SparrowSpriteCanvas } from './SparrowSpriteCanvas';
 import type {
   RuntimeCharacterAsset,
   RuntimeStageAsset,
@@ -51,7 +54,7 @@ interface GameplayCanvasProps {
   gfChar?: RuntimeCharacterAsset | null;
   customStage?: RuntimeStageAsset | null;
   onExit: (target: PlaySessionConfig['returnTo']) => void;
-  onOpenOptions: () => void;
+  onOpenOptions: (category?: 'controls' | null) => void;
   onNextWeekSong?: () => void;
   onScoreSaved: () => void;
 }
@@ -552,16 +555,22 @@ export function GameplayCanvas({
   const lastBeatIndexRef = useRef<number>(-1);
 
   const [phase, setPhase] = useState<PlayPhase>('LOADING');
+  const [gameOverStage, setGameOverStage] = useState<'dies' | 'loop' | 'confirm'>('dies');
+  const [pauseIndex, setPauseIndex] = useState(0);
+  const [blueBalledCount, setBlueBalledCount] = useState(0);
   const [countdownStep, setCountdownStep] = useState<number>(-1);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [hudStats, setHudStats] = useState<GameplayStats>(createInitialStats());
-  const [hudTimeMs, setHudTimeMs] = useState(0);
-  const [hudDurationMs, setHudDurationMs] = useState(30000);
+  const [, setHudTimeMs] = useState(0);
+  const [, setHudDurationMs] = useState(30000);
   const [fps, setFps] = useState(60);
   const [isNewBest, setIsNewBest] = useState(false);
 
   // Mutable high-frequency refs for 60fps loop
   const phaseRef = useRef<PlayPhase>('LOADING');
+  const pauseIndexRef = useRef<number>(0);
+  const gameOverStageRef = useRef<'dies' | 'loop' | 'confirm'>('dies');
+  const gameOverTimerRef = useRef<number | null>(null);
   const optionsRef = useRef<EngineOptions>(options);
   const notesRef = useRef<RuntimeNote[]>([]);
   const statsRef = useRef<GameplayStats>(createInitialStats());
@@ -583,6 +592,8 @@ export function GameplayCanvas({
 
   optionsRef.current = options;
   phaseRef.current = phase;
+  pauseIndexRef.current = pauseIndex;
+  gameOverStageRef.current = gameOverStage;
 
   useEffect(() => {
     sharedAudioEngine.applyOptions(options);
@@ -622,6 +633,8 @@ export function GameplayCanvas({
     loadRatingSprites().then((sprites) => {
       if (active) ratingSpritesRef.current = sprites;
     });
+    // Preload Boyfriend Dead Sparrow atlas so Game Over plays instantaneously
+    loadSparrowBundle(BF_DEAD_ASSETS.imageUrl, BF_DEAD_ASSETS.xmlUrl);
     (Object.keys(COUNTDOWN_IMAGES) as (keyof typeof COUNTDOWN_IMAGES)[]).forEach((key) => {
       const img = new Image();
       img.onload = () => {
@@ -631,6 +644,10 @@ export function GameplayCanvas({
     });
     return () => {
       active = false;
+      if (gameOverTimerRef.current !== null) {
+        window.clearTimeout(gameOverTimerRef.current);
+        gameOverTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -664,9 +681,15 @@ export function GameplayCanvas({
   }, [chart, song.meta.opponentModeAllowed]);
 
   const startSongFlow = useCallback(async () => {
+    if (gameOverTimerRef.current !== null) {
+      window.clearTimeout(gameOverTimerRef.current);
+      gameOverTimerRef.current = null;
+    }
     setLoadError(null);
     setPhase('LOADING');
     phaseRef.current = 'LOADING';
+    setGameOverStage('dies');
+    gameOverStageRef.current = 'dies';
     setIsNewBest(false);
 
     notesRef.current = buildRuntimeNotes();
@@ -828,6 +851,8 @@ export function GameplayCanvas({
   const togglePause = useCallback(() => {
     if (phaseRef.current === 'PLAYING') {
       sharedAudioEngine.pause();
+      setPauseIndex(0);
+      pauseIndexRef.current = 0;
       setPhase('PAUSED');
       phaseRef.current = 'PAUSED';
     } else if (phaseRef.current === 'PAUSED') {
@@ -837,6 +862,22 @@ export function GameplayCanvas({
       lastFrameRef.current = performance.now();
     }
   }, []);
+
+  const triggerGameOverRetry = useCallback(() => {
+    if (phaseRef.current !== 'GAME_OVER' || gameOverStageRef.current === 'confirm') return;
+    if (gameOverTimerRef.current !== null) {
+      window.clearTimeout(gameOverTimerRef.current);
+      gameOverTimerRef.current = null;
+    }
+    sharedAudioEngine.unlock();
+    sharedAudioEngine.playMenuSfx('confirm');
+    setGameOverStage('confirm');
+    gameOverStageRef.current = 'confirm';
+    gameOverTimerRef.current = window.setTimeout(() => {
+      gameOverTimerRef.current = null;
+      startSongFlow();
+    }, 1150);
+  }, [startSongFlow]);
 
   // Keyboard bindings
   useEffect(() => {
@@ -855,6 +896,51 @@ export function GameplayCanvas({
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (phaseRef.current === 'GAME_OVER') {
+        if ((e.code === 'Enter' || e.code === 'Space') && !e.repeat) {
+          e.preventDefault();
+          triggerGameOverRetry();
+        } else if (e.code === 'Escape' || e.code === 'Backspace') {
+          e.preventDefault();
+          if (gameOverTimerRef.current !== null) {
+            window.clearTimeout(gameOverTimerRef.current);
+            gameOverTimerRef.current = null;
+          }
+          sharedAudioEngine.playMenuSfx('cancel');
+          onExit(session.returnTo);
+        } else if (e.code === optionsRef.current.keyBinds.restart && !e.repeat) {
+          e.preventDefault();
+          triggerGameOverRetry();
+        }
+        return;
+      }
+
+      if (phaseRef.current === 'PAUSED') {
+        if (e.code === 'ArrowUp' || e.code === 'KeyW') {
+          e.preventDefault();
+          sharedAudioEngine.playMenuSfx('scroll');
+          setPauseIndex((prev) => (prev - 1 + 5) % 5);
+          return;
+        }
+        if (e.code === 'ArrowDown' || e.code === 'KeyS') {
+          e.preventDefault();
+          sharedAudioEngine.playMenuSfx('scroll');
+          setPauseIndex((prev) => (prev + 1) % 5);
+          return;
+        }
+        if ((e.code === 'Enter' || e.code === 'Space') && !e.repeat) {
+          e.preventDefault();
+          const idx = pauseIndexRef.current;
+          sharedAudioEngine.playMenuSfx('confirm');
+          if (idx === 0) togglePause();
+          else if (idx === 1) startSongFlow();
+          else if (idx === 2) onOpenOptions('controls');
+          else if (idx === 3) onOpenOptions(null);
+          else onExit(session.returnTo);
+          return;
+        }
+      }
+
       if (e.code === optionsRef.current.keyBinds.pause || e.code === 'KeyP' || e.code === 'Escape') {
         if (phaseRef.current === 'PLAYING' || phaseRef.current === 'PAUSED') {
           e.preventDefault();
@@ -864,7 +950,7 @@ export function GameplayCanvas({
       }
 
       if (e.code === optionsRef.current.keyBinds.restart) {
-        if (phaseRef.current === 'PLAYING' || phaseRef.current === 'PAUSED' || phaseRef.current === 'GAME_OVER') {
+        if (phaseRef.current === 'PLAYING' || phaseRef.current === 'PAUSED') {
           e.preventDefault();
           startSongFlow();
         }
@@ -896,7 +982,7 @@ export function GameplayCanvas({
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
     };
-  }, [handleLanePress, startSongFlow, togglePause]);
+  }, [handleLanePress, onExit, onOpenOptions, session.returnTo, startSongFlow, togglePause, triggerGameOverRetry]);
 
   // Main 60fps Game Loop & Canvas Renderer
   useEffect(() => {
@@ -1055,9 +1141,22 @@ export function GameplayCanvas({
         // Check Game Over
         if (!opts.noFail && !opts.botplay && statsRef.current.health <= 0.001) {
           sharedAudioEngine.stop();
+          setBlueBalledCount((c) => c + 1);
           setHudStats({ ...statsRef.current });
+          setGameOverStage('dies');
+          gameOverStageRef.current = 'dies';
           setPhase('GAME_OVER');
           phaseRef.current = 'GAME_OVER';
+          if (gameOverTimerRef.current !== null) {
+            window.clearTimeout(gameOverTimerRef.current);
+          }
+          // Transition from "BF dies" (58 frames @ 24fps ≈ 2417ms) into "BF Dead Loop"
+          gameOverTimerRef.current = window.setTimeout(() => {
+            if (phaseRef.current === 'GAME_OVER' && gameOverStageRef.current === 'dies') {
+              setGameOverStage('loop');
+              gameOverStageRef.current = 'loop';
+            }
+          }, 2420);
         }
 
         // Check Song Complete
@@ -1528,107 +1627,55 @@ export function GameplayCanvas({
   }, [chart.scrollSpeed, customStage, difficulty, getReceptorCoords, gfChar, onScoreSaved, opponentChar, playerChar, song, spawnHitSplash]);
 
   const healthPct = Math.max(0, Math.min(100, (hudStats.health / 2) * 100));
-  const progressPct = hudDurationMs > 0 ? Math.min(100, (hudTimeMs / hudDurationMs) * 100) : 0;
 
   return (
     <div className="relative h-screen w-full overflow-hidden bg-[#0E1015] select-none">
       {/* Main 60fps Rhythm Canvas */}
       <canvas ref={canvasRef} className="block h-full w-full" />
 
-      {/* Top Compact Song Progress & Utility Bar */}
-      <div className="pointer-events-none fixed inset-x-0 top-0 z-20 flex items-center justify-between gap-4 px-5 py-3">
-        <div className="flex items-center gap-3 text-xs text-slate-300">
-          <span className="font-display text-lg font-extrabold tracking-wide text-white uppercase">
-            {song.meta.displayName || song.meta.name}
-          </span>
-          <span aria-hidden="true" className="text-slate-500">·</span>
-          <span className="capitalize text-amber-400 font-medium">{difficulty}</span>
-          <span aria-hidden="true" className="text-slate-500">·</span>
-          <span className="font-mono-tabular">{song.meta.bpm} BPM</span>
-          {options.botplay && (
-            <>
-              <span aria-hidden="true" className="text-slate-500">·</span>
-              <span className="font-medium text-cyan-400">Botplay</span>
-            </>
-          )}
-          {options.opponentMode && song.meta.opponentModeAllowed !== false && (
-            <>
-              <span aria-hidden="true" className="text-slate-500">·</span>
-              <span className="font-medium text-amber-300">Opponent Mode</span>
-            </>
-          )}
-        </div>
+      {/* Authentic Top-Left Codename Engine Debug Readout */}
+      {options.showFps && <CodenameCornerHud fps={fps} />}
 
-        {/* Center Song Progress */}
-        <div className="hidden md:flex items-center gap-3 w-72">
-          <span className="font-mono-tabular text-xs text-slate-300 w-10 text-right">{formatTimeMs(hudTimeMs)}</span>
-          <div className="relative h-1.5 flex-1 overflow-hidden rounded-full bg-white/15">
-            <div
-              className="h-full rounded-full bg-[#F5A623] transition-[width] duration-75"
-              style={{ width: `${progressPct}%` }}
-            />
-          </div>
-          <span className="font-mono-tabular text-xs text-slate-400 w-10">{formatTimeMs(hudDurationMs)}</span>
-        </div>
-
-        <div className="pointer-events-auto flex items-center gap-2">
-          {options.showFps && (
-            <span className="font-mono-tabular text-xs text-slate-400 mr-2">{fps} FPS</span>
-          )}
-          <button
-            onClick={togglePause}
-            aria-label="Pause"
-            className="flex h-9 w-9 items-center justify-center rounded-md bg-black/55 text-slate-200 border border-white/10 hover:bg-black/80 hover:text-white transition-colors"
-          >
-            {phase === 'PAUSED' ? <Play className="h-4 w-4" /> : <Pause className="h-4 w-4" />}
-          </button>
-          <button
-            onClick={startSongFlow}
-            aria-label="Restart Track"
-            className="flex h-9 w-9 items-center justify-center rounded-md bg-black/55 text-slate-200 border border-white/10 hover:bg-black/80 hover:text-white transition-colors"
-          >
-            <RotateCcw className="h-4 w-4" />
-          </button>
-        </div>
+      {/* Discreet Top-Right Pause / Restart Controls */}
+      <div className="pointer-events-auto fixed right-3 top-2.5 z-20 flex items-center gap-1.5 opacity-60 hover:opacity-100 transition-opacity">
+        <button
+          onClick={togglePause}
+          aria-label="Pause"
+          className="flex h-8 w-8 items-center justify-center rounded bg-black/45 text-white border border-white/15 hover:bg-black/75 transition-colors cursor-pointer"
+        >
+          <Pause className="h-3.5 w-3.5" />
+        </button>
+        <button
+          onClick={startSongFlow}
+          aria-label="Restart Track"
+          className="flex h-8 w-8 items-center justify-center rounded bg-black/45 text-white border border-white/15 hover:bg-black/75 transition-colors cursor-pointer"
+        >
+          <RotateCcw className="h-3.5 w-3.5" />
+        </button>
       </div>
 
-      {/* Bottom Classic FNF Health Bar & Telemetry */}
-      <div className="pointer-events-none fixed inset-x-0 bottom-0 z-20 flex flex-col items-center gap-2 px-6 pb-4">
-        {/* Touch Lane Buttons for mobile / pointer testing */}
-        <div className="pointer-events-auto flex md:hidden items-center justify-center gap-3 pb-2">
-          {([0, 1, 2, 3] as LaneDirection[]).map((lane) => (
-            <button
-              key={lane}
-              onPointerDown={() => {
-                pressedRef.current[lane] = true;
-                handleLanePress(lane);
-              }}
-              onPointerUp={() => {
-                pressedRef.current[lane] = false;
-              }}
-              onPointerLeave={() => {
-                pressedRef.current[lane] = false;
-              }}
-              className="flex h-14 w-16 items-center justify-center rounded-lg border-2 font-mono text-sm font-bold text-white active:scale-95 transition-transform"
-              style={{
-                borderColor: LANE_COLORS[lane].main,
-                backgroundColor: `${LANE_COLORS[lane].dark}CC`,
-              }}
-            >
-              {formatKeyCode(
-                lane === 0
-                  ? options.keyBinds.left
-                  : lane === 1
-                    ? options.keyBinds.down
-                    : lane === 2
-                      ? options.keyBinds.up
-                      : options.keyBinds.right,
-              )}
-            </button>
-          ))}
-        </div>
+      {/* Codename Engine Health Bar & Accuracy/Misses/Score Telemetry
+          (Top when Downscroll is enabled; Bottom in Upscroll) */}
+      <div
+        className={`pointer-events-none fixed inset-x-0 z-20 flex flex-col items-center px-6 ${
+          options.downscroll ? 'top-6' : 'bottom-4'
+        }`}
+      >
+        <div className="flex w-full max-w-[601px] flex-col items-center">
+          {/* Telemetry row sits directly ABOVE the health bar in downscroll, BELOW in upscroll */}
+          {options.downscroll && (
+            <div className="mb-1.5 flex flex-wrap items-center justify-center gap-x-6 gap-y-0.5 fnf-mono-hud text-[13px] font-bold">
+              <span>
+                Accuracy:{' '}
+                {hudStats.totalNotesHitOrMissed === 0
+                  ? '-% - [N/A]'
+                  : `${Math.round(hudStats.accuracy)}% - [${hudStats.rank}${hudStats.isFC ? ' FC' : ''}]`}
+              </span>
+              <span>Misses: {hudStats.misses}</span>
+              <span>Score: {hudStats.score}</span>
+            </div>
+          )}
 
-        <div className="w-full max-w-[601px]">
           <div className="relative isolate w-full aspect-[601/19]">
             {/* Character-colored fill layer (dynamically reflects active Opponent & Player colors) */}
             <div className="absolute inset-x-[4px] inset-y-[3px] flex overflow-hidden rounded-[2px] bg-[#1A1E29]">
@@ -1654,16 +1701,54 @@ export function GameplayCanvas({
               className="pointer-events-none absolute inset-0 h-full w-full mix-blend-multiply select-none"
             />
           </div>
-          <div className="mt-2 flex items-center justify-center gap-4 font-mono-tabular text-xs font-semibold text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]">
-            <span>Score: {formatScore(hudStats.score)}</span>
-            <span aria-hidden="true" className="text-slate-500">·</span>
-            <span>Misses: {hudStats.misses}</span>
-            <span aria-hidden="true" className="text-slate-500">·</span>
-            <span>Accuracy: {hudStats.accuracy.toFixed(1)}%</span>
-            <span aria-hidden="true" className="text-slate-500">·</span>
-            <span>Rank: {hudStats.rank}{hudStats.isFC && hudStats.totalNotesHitOrMissed > 0 ? ' (FC)' : ''}</span>
-          </div>
+
+          {!options.downscroll && (
+            <div className="mt-1.5 flex flex-wrap items-center justify-center gap-x-6 gap-y-0.5 fnf-mono-hud text-[13px] font-bold">
+              <span>
+                Accuracy:{' '}
+                {hudStats.totalNotesHitOrMissed === 0
+                  ? '-% - [N/A]'
+                  : `${Math.round(hudStats.accuracy)}% - [${hudStats.rank}${hudStats.isFC ? ' FC' : ''}]`}
+              </span>
+              <span>Misses: {hudStats.misses}</span>
+              <span>Score: {hudStats.score}</span>
+            </div>
+          )}
         </div>
+      </div>
+
+      {/* Touch Lane Buttons for mobile / pointer play */}
+      <div className="pointer-events-auto fixed inset-x-0 bottom-3 z-20 flex md:hidden items-center justify-center gap-3">
+        {([0, 1, 2, 3] as LaneDirection[]).map((lane) => (
+          <button
+            key={lane}
+            onPointerDown={() => {
+              pressedRef.current[lane] = true;
+              handleLanePress(lane);
+            }}
+            onPointerUp={() => {
+              pressedRef.current[lane] = false;
+            }}
+            onPointerLeave={() => {
+              pressedRef.current[lane] = false;
+            }}
+            className="flex h-14 w-16 items-center justify-center rounded-lg border-2 font-mono text-sm font-bold text-white active:scale-95 transition-transform"
+            style={{
+              borderColor: LANE_COLORS[lane].main,
+              backgroundColor: `${LANE_COLORS[lane].dark}CC`,
+            }}
+          >
+            {formatKeyCode(
+              lane === 0
+                ? options.keyBinds.left
+                : lane === 1
+                  ? options.keyBinds.down
+                  : lane === 2
+                    ? options.keyBinds.up
+                    : options.keyBinds.right,
+            )}
+          </button>
+        ))}
       </div>
 
       {/* Screen-reader / accessible countdown announcement (visual rendered on canvas) */}
@@ -1705,76 +1790,116 @@ export function GameplayCanvas({
         </div>
       )}
 
-      {/* Pause Overlay */}
+      {/* Authentic Codename Engine Translucent Pause Overlay — NO box card! */}
       {phase === 'PAUSED' && (
-        <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/75 backdrop-blur-sm">
-          <div className="w-full max-w-sm rounded-xl border border-white/10 bg-[#161A24] p-7">
-            <h2 className="font-display italic text-5xl font-extrabold uppercase tracking-tight text-white">
-              Paused
-            </h2>
-            <p className="mt-1 text-xs text-slate-400">
-              {song.meta.displayName || song.meta.name} · {difficulty} · {song.meta.bpm} BPM
-            </p>
-            <div className="mt-6 flex flex-col gap-2.5">
-              <button
-                onClick={togglePause}
-                className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#F5A623] px-5 py-3 text-sm font-semibold text-[#0E1015] hover:bg-[#FFB740] transition-colors"
-              >
-                <Play className="h-4 w-4" />
-                Resume
-              </button>
-              <button
-                onClick={startSongFlow}
-                className="flex w-full items-center justify-center gap-2 rounded-lg bg-white/10 px-5 py-3 text-sm font-medium text-white hover:bg-white/15 transition-colors"
-              >
-                <RotateCcw className="h-4 w-4" />
-                Restart Song
-              </button>
-              <button
-                onClick={onOpenOptions}
-                className="flex w-full items-center justify-center gap-2 rounded-lg bg-white/5 border border-white/10 px-5 py-3 text-sm font-medium text-slate-200 hover:bg-white/10 transition-colors"
-              >
-                <Settings className="h-4 w-4" />
-                Options
-              </button>
-              <button
-                onClick={() => onExit(session.returnTo)}
-                className="flex w-full items-center justify-center gap-2 rounded-lg px-5 py-2.5 text-sm font-medium text-slate-400 hover:text-white transition-colors"
-              >
-                <LogOut className="h-4 w-4" />
-                {session.returnTo === 'EDITORS' ? 'Back to Editor' : 'Exit to Menu'}
-              </button>
-            </div>
+        <div className="fixed inset-0 z-40 overflow-hidden bg-black/62 select-none">
+          {/* Top-right Song Info */}
+          <div className="fixed right-6 top-5 z-50 text-right font-mono text-[clamp(1.1rem,2vw,1.65rem)] font-bold leading-snug text-white drop-shadow-[0_2px_3px_rgba(0,0,0,0.9)]">
+            <div>{song.meta.displayName || song.meta.name}</div>
+            <div className="uppercase">{difficulty}</div>
+            <div>Blue balled: {blueBalledCount}</div>
+          </div>
+
+          {/* Left-aligned Bold Outlined Pause Options */}
+          <div className="flex h-full flex-col items-start justify-center gap-5 sm:gap-7 px-8 sm:px-14">
+            {[
+              { label: 'RESUME', action: togglePause },
+              { label: 'RESTART SONG', action: startSongFlow },
+              { label: 'CHANGE CONTROLS', action: () => onOpenOptions('controls') },
+              { label: 'CHANGE OPTIONS', action: () => onOpenOptions(null) },
+              {
+                label: session.returnTo === 'EDITORS' ? 'BACK TO EDITOR' : 'EXIT TO MENU',
+                action: () => onExit(session.returnTo),
+              },
+            ].map((item, idx) => {
+              const isSelected = idx === pauseIndex;
+              return (
+                <button
+                  key={item.label}
+                  type="button"
+                  onMouseEnter={() => {
+                    if (idx !== pauseIndex) {
+                      sharedAudioEngine.playMenuSfx('scroll');
+                      setPauseIndex(idx);
+                    }
+                  }}
+                  onClick={() => {
+                    sharedAudioEngine.playMenuSfx('confirm');
+                    item.action();
+                  }}
+                  style={{
+                    transform: isSelected ? 'translateX(28px)' : 'translateX(0)',
+                  }}
+                  className={`cursor-pointer bg-transparent border-0 uppercase leading-none text-left transition-transform duration-100 ${
+                    isSelected
+                      ? 'fnf-alphabet text-[clamp(2.35rem,4.9vw,3.9rem)]'
+                      : 'fnf-alphabet-dim hover:opacity-80 text-[clamp(2.1rem,4.3vw,3.45rem)]'
+                  }`}
+                >
+                  {item.label}
+                </button>
+              );
+            })}
           </div>
         </div>
       )}
 
-      {/* Game Over Overlay */}
+      {/* Game Over Overlay — Animated Boyfriend Dead (BF dies -> BF Dead Loop -> BF Dead confirm) */}
       {phase === 'GAME_OVER' && (
-        <div className="fixed inset-0 z-40 flex items-center justify-center bg-[#090B0F]/92">
-          <div className="w-full max-w-md rounded-xl border border-red-500/30 bg-[#18131A] p-8 text-center">
-            <h2 className="font-display italic text-6xl font-extrabold uppercase tracking-tight text-[#F9393F]">
-              Mic Dropped
-            </h2>
-            <p className="mt-2 text-sm text-slate-300">
-              Health ran out on {song.meta.displayName || song.meta.name} ({difficulty}).
+        <div className="fixed inset-0 z-40 flex flex-col items-center justify-center bg-black px-6">
+          <div className="flex flex-col items-center justify-center">
+            <SparrowSpriteCanvas
+              imageUrl={BF_DEAD_ASSETS.imageUrl}
+              xmlUrl={BF_DEAD_ASSETS.xmlUrl}
+              prefix={
+                gameOverStage === 'confirm'
+                  ? BF_DEAD_ASSETS.confirmPrefix
+                  : gameOverStage === 'loop'
+                    ? BF_DEAD_ASSETS.loopPrefix
+                    : BF_DEAD_ASSETS.diesPrefix
+              }
+              fps={24}
+              loop={gameOverStage === 'loop'}
+              restartKey={gameOverStage}
+              height={320}
+              align="bottom-center"
+              padRatio={0.05}
+              ariaLabel="Boyfriend Game Over"
+              className="max-w-[85vw] h-auto"
+            />
+          </div>
+
+          <div className="mt-4 flex flex-col items-center gap-3 text-center">
+            <p className="text-sm font-medium tracking-wide text-slate-300">
+              {gameOverStage === 'confirm'
+                ? 'Retrying...'
+                : 'Press Enter or Space to Retry · Esc to Exit'}
             </p>
-            <div className="mt-6 flex justify-center gap-6 font-mono-tabular text-xs text-slate-300">
+            <div className="flex justify-center gap-5 font-mono-tabular text-xs text-slate-400">
               <span>Score: {formatScore(hudStats.score)}</span>
+              <span aria-hidden="true">·</span>
               <span>Max Combo: {hudStats.maxCombo}</span>
+              <span aria-hidden="true">·</span>
               <span>Misses: {hudStats.misses}</span>
             </div>
-            <div className="mt-7 flex items-center justify-center gap-3">
+            <div className="mt-2 flex items-center justify-center gap-3">
               <button
-                onClick={startSongFlow}
-                className="flex items-center gap-2 rounded-lg bg-[#F5A623] px-6 py-3 text-sm font-semibold text-[#0E1015] hover:bg-[#FFB740]"
+                disabled={gameOverStage === 'confirm'}
+                onClick={triggerGameOverRetry}
+                className="flex items-center gap-2 rounded-lg bg-[#F5A623] px-6 py-2.5 text-sm font-bold uppercase tracking-wide text-[#0E1015] hover:bg-[#FFB740] disabled:opacity-60 transition-colors"
               >
                 <RotateCcw className="h-4 w-4" />
-                Retry Track
+                {gameOverStage === 'confirm' ? 'Retrying...' : 'Retry'}
               </button>
               <button
-                onClick={() => onExit(session.returnTo)}
-                className="rounded-lg bg-white/10 px-5 py-3 text-sm font-medium text-white hover:bg-white/15"
+                onClick={() => {
+                  if (gameOverTimerRef.current !== null) {
+                    window.clearTimeout(gameOverTimerRef.current);
+                    gameOverTimerRef.current = null;
+                  }
+                  onExit(session.returnTo);
+                }}
+                className="rounded-lg border border-white/15 bg-white/5 px-5 py-2.5 text-sm font-medium text-slate-200 hover:bg-white/15 transition-colors"
               >
                 Back to Menu
               </button>

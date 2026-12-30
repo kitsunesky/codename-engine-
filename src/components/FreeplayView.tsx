@@ -1,10 +1,10 @@
-import { useMemo, useState } from 'react';
-import { Play, Search, Trash2 } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { ArrowLeft, Search, Trash2 } from 'lucide-react';
 import type { EngineOptions, SongEntry } from '../types/codename';
-import { countChartNotes } from '../data/demoTrack';
-import { formatScore } from '../engine/rhythmCore';
+import { MENU_BG_BLUE_URL } from '../data/gameAssets';
 import { makeScoreKey, type ScoreMap } from '../engine/storage';
 import { sharedAudioEngine } from '../engine/audioEngine';
+import { CodenameCornerHud } from './CodenameCornerHud';
 
 interface FreeplayViewProps {
   songs: SongEntry[];
@@ -13,6 +13,7 @@ interface FreeplayViewProps {
   onToggleOpponentMode: () => void;
   onPlaySong: (song: SongEntry, difficulty: string) => void;
   onDeleteMod: (songId: string) => void;
+  onBack: () => void;
 }
 
 export function FreeplayView({
@@ -22,9 +23,11 @@ export function FreeplayView({
   onToggleOpponentMode,
   onPlaySong,
   onDeleteMod,
+  onBack,
 }: FreeplayViewProps) {
   const [query, setQuery] = useState('');
-  const [selectedSongId, setSelectedSongId] = useState<string>(songs[0]?.id || '');
+  const [showSearch, setShowSearch] = useState(false);
+  const [selectedIndex, setSelectedIndex] = useState(0);
   const [selectedDiff, setSelectedDiff] = useState<string>('normal');
 
   const filtered = useMemo(() => {
@@ -37,228 +40,250 @@ export function FreeplayView({
     });
   }, [query, songs]);
 
-  const activeSong = filtered.find((s) => s.id === selectedSongId) || filtered[0] || songs[0];
-  const availableDiffs = activeSong ? Object.keys(activeSong.charts) : [];
+  const safeIdx = filtered.length === 0 ? 0 : Math.min(selectedIndex, filtered.length - 1);
+  const activeSong = filtered[safeIdx];
+  const availableDiffs = useMemo(
+    () => (activeSong ? Object.keys(activeSong.charts) : []),
+    [activeSong],
+  );
   const effectiveDiff = availableDiffs.includes(selectedDiff)
     ? selectedDiff
-    : availableDiffs.includes('hard')
-      ? 'hard'
-      : availableDiffs[0] || 'hard';
+    : availableDiffs.includes('normal')
+      ? 'normal'
+      : availableDiffs.includes('hard')
+        ? 'hard'
+        : availableDiffs[0] || 'hard';
 
-  const activeChart = activeSong?.charts[effectiveDiff];
-  const noteCounts = activeChart ? countChartNotes(activeChart) : { total: 0, player: 0, opponent: 0, sustains: 0 };
   const bestScore = activeSong ? scores[makeScoreKey(activeSong.id, effectiveDiff)] : undefined;
 
+  const cycleSong = useCallback(
+    (dir: number) => {
+      if (filtered.length <= 1) return;
+      sharedAudioEngine.playMenuSfx('scroll');
+      setSelectedIndex((prev) => (prev + dir + filtered.length) % filtered.length);
+    },
+    [filtered.length],
+  );
+
+  const cycleDiff = useCallback(
+    (dir: number) => {
+      if (availableDiffs.length <= 1) return;
+      sharedAudioEngine.playMenuSfx('scroll');
+      const idx = Math.max(0, availableDiffs.indexOf(effectiveDiff));
+      setSelectedDiff(availableDiffs[(idx + dir + availableDiffs.length) % availableDiffs.length]);
+    },
+    [availableDiffs, effectiveDiff],
+  );
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (showSearch && document.activeElement?.tagName === 'INPUT') {
+        if (e.code === 'Escape') {
+          e.preventDefault();
+          setShowSearch(false);
+        }
+        return;
+      }
+
+      if (e.code === 'Escape' || e.code === 'Backspace') {
+        e.preventDefault();
+        sharedAudioEngine.playMenuSfx('cancel');
+        onBack();
+      } else if (e.code === 'ArrowUp' || e.code === 'KeyW') {
+        e.preventDefault();
+        cycleSong(-1);
+      } else if (e.code === 'ArrowDown' || e.code === 'KeyS') {
+        e.preventDefault();
+        cycleSong(1);
+      } else if (e.code === 'ArrowLeft' || e.code === 'KeyA') {
+        e.preventDefault();
+        cycleDiff(-1);
+      } else if (e.code === 'ArrowRight' || e.code === 'KeyD') {
+        e.preventDefault();
+        cycleDiff(1);
+      } else if (e.code === 'Tab') {
+        e.preventDefault();
+        sharedAudioEngine.playMenuSfx('scroll');
+        onToggleOpponentMode();
+      } else if (e.code === 'Enter' || e.code === 'Space') {
+        if (activeSong) {
+          e.preventDefault();
+          sharedAudioEngine.playMenuSfx('confirm');
+          onPlaySong(activeSong, effectiveDiff);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeSong, cycleDiff, cycleSong, effectiveDiff, onBack, onPlaySong, onToggleOpponentMode, showSearch]);
+
+  const bgTint = activeSong?.accentColor || '#8A63D2';
+
   return (
-    <main className="mx-auto max-w-6xl px-6 py-10">
-      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-white/10 pb-6">
-        <div>
-          <h1 className="font-display italic text-5xl font-extrabold uppercase tracking-tight text-white">
-            Freeplay
-          </h1>
-          <p className="mt-1 text-sm text-slate-400">
-            Browse built-in demo tracks and imported Codename Engine charts.
-          </p>
+    <div className="relative h-screen w-full overflow-hidden bg-[#1D1533] select-none">
+      {/* Full-bleed blue/tinted sketchy menu background */}
+      <img
+        src={MENU_BG_BLUE_URL}
+        alt=""
+        aria-hidden="true"
+        className="absolute inset-0 h-full w-full object-cover object-center select-none"
+      />
+      <div
+        className="pointer-events-none absolute inset-0 transition-colors duration-300"
+        style={{
+          backgroundColor: bgTint,
+          mixBlendMode: 'multiply',
+          opacity: 0.55,
+        }}
+      />
+      <div className="pointer-events-none absolute inset-0 bg-[#1B1230]/22" />
+
+      <CodenameCornerHud />
+
+      {/* Top-right Translucent Dark Codename Score Box */}
+      <aside className="fixed right-0 top-0 z-20 min-w-[270px] sm:min-w-[330px] bg-black/58 px-5 py-3 text-center backdrop-blur-[1px]">
+        <div className="font-mono text-[clamp(1.05rem,1.9vw,1.45rem)] font-bold tracking-wide text-white leading-tight">
+          PERSONAL BEST: {bestScore?.score || 0}
         </div>
 
-        <div className="flex flex-wrap items-center gap-3">
-          <div className="relative">
-            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-            <input
-              type="text"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search tracks..."
-              className="w-56 rounded-lg border border-white/10 bg-[#161A24] py-2 pl-9 pr-3 text-sm text-white placeholder:text-slate-500 focus:border-[#F5A623]"
-            />
-          </div>
-
+        <div className="mt-1.5 flex items-center justify-center gap-3 font-mono text-sm sm:text-base font-bold text-white uppercase tracking-wider">
           <button
+            type="button"
+            onClick={() => cycleDiff(-1)}
+            disabled={availableDiffs.length <= 1}
+            className="cursor-pointer bg-transparent border-0 px-1 text-white/90 hover:text-[#FFE066] disabled:opacity-30"
+          >
+            &lt;
+          </button>
+          <span className="min-w-[92px] text-center">{effectiveDiff.toUpperCase()}</span>
+          <button
+            type="button"
+            onClick={() => cycleDiff(1)}
+            disabled={availableDiffs.length <= 1}
+            className="cursor-pointer bg-transparent border-0 px-1 text-white/90 hover:text-[#FFE066] disabled:opacity-30"
+          >
+            &gt;
+          </button>
+        </div>
+
+        <div className="mt-1.5 flex items-center justify-center gap-2">
+          <button
+            type="button"
             onClick={() => {
               sharedAudioEngine.playMenuSfx('scroll');
               onToggleOpponentMode();
             }}
-            className={`rounded-lg border px-4 py-2 text-xs font-semibold whitespace-nowrap transition-colors ${
-              options.opponentMode
-                ? 'border-[#F5A623] bg-[#F5A623]/15 text-[#F5A623]'
-                : 'border-white/10 bg-[#161A24] text-slate-300 hover:text-white'
-            }`}
+            className="cursor-pointer bg-transparent border-0 font-mono text-xs font-bold tracking-wider text-white/90 hover:text-[#FFE066] transition-colors"
           >
-            Opponent Mode: {options.opponentMode ? 'On' : 'Off'}
+            [TAB] {options.opponentMode ? 'Opponent' : 'Solo'}
           </button>
+          {activeSong?.source === 'mod' && (
+            <button
+              type="button"
+              onClick={() => onDeleteMod(activeSong.id)}
+              aria-label="Delete imported mod"
+              className="ml-2 inline-flex items-center rounded p-1 text-red-400 hover:bg-red-500/20 cursor-pointer"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          )}
         </div>
-      </div>
+      </aside>
 
-      <div className="mt-8 grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
-        {/* Song List */}
-        <div className="lg:col-span-7 flex flex-col gap-2">
-          {filtered.length === 0 ? (
-            <div className="rounded-xl border border-white/10 bg-[#161A24] p-8 text-center text-sm text-slate-400">
-              No tracks match &ldquo;{query}&rdquo;.
-            </div>
-          ) : (
-            filtered.map((song) => {
-              const isSelected = activeSong?.id === song.id;
-              const bestForSong = scores[makeScoreKey(song.id, effectiveDiff)];
+      {/* Left-aligned Diagonal Vertical Bold Outlined Song List */}
+      <div className="relative z-10 flex h-full w-full flex-col justify-center overflow-hidden px-6 sm:px-14">
+        {filtered.length === 0 ? (
+          <div className="fnf-alphabet text-4xl">No matching tracks</div>
+        ) : (
+          <div className="flex flex-col items-start gap-2 sm:gap-3">
+            {filtered.map((song, idx) => {
+              const distance = idx - safeIdx;
+              if (Math.abs(distance) > 5) return null;
+              const isSelected = idx === safeIdx;
+              const offsetX = distance * 26 + (isSelected ? 48 : 16);
               return (
                 <button
                   key={song.id}
-                  onClick={() => {
-                    sharedAudioEngine.playMenuSfx('scroll');
-                    setSelectedSongId(song.id);
+                  type="button"
+                  onMouseEnter={() => {
+                    if (idx !== safeIdx) {
+                      sharedAudioEngine.playMenuSfx('scroll');
+                      setSelectedIndex(idx);
+                    }
                   }}
-                  className={`flex w-full items-center justify-between gap-4 rounded-xl border p-4 text-left transition-all ${
+                  onClick={() => {
+                    if (isSelected) {
+                      sharedAudioEngine.playMenuSfx('confirm');
+                      onPlaySong(song, effectiveDiff);
+                    } else {
+                      sharedAudioEngine.playMenuSfx('scroll');
+                      setSelectedIndex(idx);
+                    }
+                  }}
+                  style={{
+                    transform: `translateX(${offsetX}px)`,
+                  }}
+                  className={`cursor-pointer bg-transparent border-0 text-left uppercase leading-none transition-transform duration-150 ${
                     isSelected
-                      ? 'border-[#F5A623] bg-[#1D2230]'
-                      : 'border-white/8 bg-[#151822] hover:border-white/20 hover:bg-[#1A1E2A]'
+                      ? 'fnf-alphabet text-[clamp(2.4rem,5.2vw,4.35rem)]'
+                      : 'fnf-alphabet-dim hover:opacity-80 text-[clamp(2rem,4.4vw,3.7rem)]'
                   }`}
                 >
-                  <div className="flex items-center gap-4 min-w-0">
-                    <div className="relative h-14 w-14 shrink-0 overflow-hidden rounded-lg bg-[#0E1015]">
-                      <img
-                        src={song.coverArtUrl}
-                        alt={song.meta.displayName || song.meta.name}
-                        referrerPolicy="no-referrer"
-                        className="h-full w-full object-cover"
-                      />
-                    </div>
-                    <div className="min-w-0">
-                      <div className="font-display italic text-2xl font-bold uppercase tracking-tight text-white truncate">
-                        {song.meta.displayName || song.meta.name}
-                      </div>
-                      <div className="mt-0.5 text-xs text-slate-400 truncate">
-                        <span>{song.source === 'builtin' ? 'Built-in Demo' : 'Imported Mod'}</span>
-                        <span aria-hidden="true" className="mx-1.5">·</span>
-                        <span className="font-mono-tabular">{song.meta.bpm} BPM</span>
-                        <span aria-hidden="true" className="mx-1.5">·</span>
-                        <span>{Object.keys(song.charts).join(', ')}</span>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="shrink-0 text-right font-mono-tabular">
-                    {bestForSong ? (
-                      <>
-                        <div className="text-sm font-bold text-[#F5A623]">{bestForSong.rank}</div>
-                        <div className="text-xs text-slate-400">{formatScore(bestForSong.score)}</div>
-                      </>
-                    ) : (
-                      <div className="text-xs text-slate-500">Unplayed</div>
-                    )}
-                  </div>
+                  {song.meta.displayName || song.meta.name}
                 </button>
               );
-            })
-          )}
-        </div>
-
-        {/* Selected Song Detail Panel */}
-        {activeSong && (
-          <div className="lg:col-span-5 rounded-xl border border-white/10 bg-[#161A24] overflow-hidden">
-            <div className="relative h-44 w-full bg-[#0E1015]">
-              <img
-                src={activeSong.stageBackgroundUrl}
-                alt={activeSong.meta.displayName || activeSong.meta.name}
-                referrerPolicy="no-referrer"
-                className="h-full w-full object-cover"
-              />
-              <div className="absolute inset-0 bg-gradient-to-t from-[#161A24] via-[#161A24]/30 to-transparent" />
-              <div className="absolute inset-x-0 bottom-0 px-6 pb-3">
-                <h2 className="font-display italic text-4xl font-extrabold uppercase leading-none text-white">
-                  {activeSong.meta.displayName || activeSong.meta.name}
-                </h2>
-                <p className="mt-1 text-xs text-slate-300">
-                  {activeSong.meta.artist || 'Codename Session'} · {activeSong.meta.bpm} BPM
-                </p>
-              </div>
-            </div>
-
-            <div className="p-6">
-              {activeSong.description && (
-                <p className="text-sm text-slate-300 leading-relaxed mb-5">
-                  {activeSong.description}
-                </p>
-              )}
-
-              {/* Difficulty Switcher */}
-              <div className="mb-5">
-                <p className="text-xs text-slate-400 mb-2">Chart Difficulty</p>
-                <div className="flex flex-wrap gap-1.5 rounded-lg bg-[#0E1015] p-1">
-                  {availableDiffs.map((diff) => {
-                    const active = diff === effectiveDiff;
-                    return (
-                      <button
-                        key={diff}
-                        onClick={() => {
-                          sharedAudioEngine.playMenuSfx('scroll');
-                          setSelectedDiff(diff);
-                        }}
-                        className={`flex-1 rounded-md px-3 py-2 text-xs font-semibold capitalize whitespace-nowrap transition-colors ${
-                          active ? 'bg-[#F5A623] text-[#0E1015]' : 'text-slate-300 hover:text-white'
-                        }`}
-                      >
-                        {diff}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Chart Stats */}
-              <div className="grid grid-cols-3 gap-4 border-y border-white/8 py-4 font-mono-tabular">
-                <div>
-                  <div className="text-xs text-slate-400">Player Notes</div>
-                  <div className="text-lg font-bold text-white">{noteCounts.player}</div>
-                </div>
-                <div>
-                  <div className="text-xs text-slate-400">Sustains</div>
-                  <div className="text-lg font-bold text-white">{noteCounts.sustains}</div>
-                </div>
-                <div>
-                  <div className="text-xs text-slate-400">Scroll Speed</div>
-                  <div className="text-lg font-bold text-white">
-                    {(options.overrideScrollSpeed ? options.scrollSpeed : activeChart?.scrollSpeed || 2.6).toFixed(2)}x
-                  </div>
-                </div>
-              </div>
-
-              {/* Personal Best */}
-              <div className="mt-4 flex items-center justify-between text-xs">
-                <span className="text-slate-400">Personal Best ({effectiveDiff})</span>
-                {bestScore ? (
-                  <span className="font-mono-tabular font-semibold text-white">
-                    {formatScore(bestScore.score)} · {bestScore.accuracy.toFixed(1)}% · {bestScore.rank}
-                  </span>
-                ) : (
-                  <span className="text-slate-500">No score saved yet</span>
-                )}
-              </div>
-
-              <div className="mt-6 flex items-center gap-3">
-                <button
-                  onClick={() => {
-                    sharedAudioEngine.playMenuSfx('confirm');
-                    onPlaySong(activeSong, effectiveDiff);
-                  }}
-                  className="flex flex-1 items-center justify-center gap-2 rounded-lg bg-[#F5A623] px-5 py-3 text-sm font-bold uppercase tracking-wide text-[#0E1015] hover:bg-[#FFB740] transition-colors"
-                >
-                  <Play className="h-4 w-4" />
-                  Play Track
-                </button>
-                {activeSong.source === 'mod' && (
-                  <button
-                    onClick={() => onDeleteMod(activeSong.id)}
-                    aria-label="Delete imported mod"
-                    className="flex h-11 w-11 items-center justify-center rounded-lg border border-red-500/30 bg-red-500/10 text-red-400 hover:bg-red-500/20 transition-colors"
-                  >
-                    <Trash2 className="h-4 w-4" />
-                  </button>
-                )}
-              </div>
-            </div>
+            })}
           </div>
         )}
       </div>
-    </main>
+
+      {/* Discreet Bottom-left Back & Search Controls */}
+      <div className="fixed bottom-3 left-3 z-20 flex items-center gap-3">
+        <button
+          type="button"
+          onClick={() => {
+            sharedAudioEngine.playMenuSfx('cancel');
+            onBack();
+          }}
+          className="inline-flex items-center gap-1.5 fnf-mono-hud text-xs font-bold hover:text-[#FFE066] cursor-pointer"
+        >
+          <ArrowLeft className="h-3.5 w-3.5" />
+          [ESC] Back
+        </button>
+
+        {showSearch ? (
+          <div className="flex items-center gap-1.5 rounded bg-black/75 px-2.5 py-1 border border-white/25">
+            <Search className="h-3.5 w-3.5 text-white/70" />
+            <input
+              type="text"
+              autoFocus
+              value={query}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                setSelectedIndex(0);
+              }}
+              placeholder="Filter tracks..."
+              className="w-36 bg-transparent font-mono text-xs text-white placeholder:text-white/40"
+            />
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={() => setShowSearch(true)}
+            className="inline-flex items-center gap-1 fnf-mono-hud text-xs font-bold opacity-75 hover:opacity-100 cursor-pointer"
+          >
+            <Search className="h-3.5 w-3.5" />
+            Search
+          </button>
+        )}
+      </div>
+
+      {/* Bottom-right Tiny Track Metadata */}
+      {activeSong && (
+        <div className="fixed bottom-3 right-4 z-20 text-right fnf-mono-hud text-xs opacity-85">
+          {activeSong.meta.artist || 'Codename Session'} · {activeSong.meta.bpm} BPM
+        </div>
+      )}
+    </div>
   );
 }

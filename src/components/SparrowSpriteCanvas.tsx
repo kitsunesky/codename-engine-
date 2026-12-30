@@ -87,10 +87,12 @@ export function SparrowSpriteCanvas({
     canvas.style.height = `${cssH}px`;
 
     let rafId: number | null = null;
-    const startTime = performance.now();
+    let startTime: number | null = null;
 
     const drawFrame = (frameIndex: number) => {
-      const f = frames[frameIndex];
+      const safeIdx = Math.max(0, Math.min(frames.length - 1, frameIndex));
+      const f = frames[safeIdx];
+      if (!f) return;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, cssW, cssH);
 
@@ -123,8 +125,9 @@ export function SparrowSpriteCanvas({
     };
 
     const tick = (now: number) => {
-      const elapsedSec = (now - startTime) / 1000;
-      const rawIdx = Math.floor(elapsedSec * fps);
+      if (startTime === null) startTime = now;
+      const elapsedSec = Math.max(0, (now - startTime) / 1000);
+      const rawIdx = Math.max(0, Math.floor(elapsedSec * fps));
       const idx = loop ? rawIdx % frames.length : Math.min(frames.length - 1, rawIdx);
       drawFrame(idx);
 
