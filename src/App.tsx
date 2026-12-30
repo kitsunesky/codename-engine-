@@ -137,19 +137,32 @@ export function App() {
   const hydrateModSongs = useCallback(async () => {
     const records = await loadAllModsFromDB();
     const entries: SongEntry[] = records.map((rec) => {
-      const coverUrl = rec.audio?.coverBlob
-        ? URL.createObjectURL(rec.audio.coverBlob)
+      const hasCover = Boolean(rec.audio?.coverBlob);
+      const coverUrl = hasCover
+        ? URL.createObjectURL(rec.audio.coverBlob!)
         : COVER_DEMO_TRACK;
+      const stageBgUrl = !rec.boundStageId && hasCover
+        ? coverUrl
+        : rec.stageBackgroundUrl || STAGE_NEON_ALLEY_BG;
       return {
         id: rec.id,
         source: 'mod',
         meta: rec.meta,
         charts: rec.charts,
-        stageBackgroundUrl: rec.stageBackgroundUrl || STAGE_NEON_ALLEY_BG,
+        events: rec.events,
+        stageBackgroundUrl: stageBgUrl,
         coverArtUrl: coverUrl,
         accentColor: rec.accentColor || rec.meta.color || '#F5A623',
         description: rec.description,
         importedAt: rec.importedAt,
+        boundStageId: rec.boundStageId,
+        boundOpponentCharId: rec.boundOpponentCharId,
+        boundPlayerCharId: rec.boundPlayerCharId,
+        boundGfCharId: rec.boundGfCharId,
+        scriptSource: rec.scriptSource,
+        scriptName: rec.scriptName,
+        skippedHxScripts: rec.skippedHxScripts,
+        importReport: rec.importReport,
         audioInfo: rec.audioInfo,
       };
     });
@@ -277,14 +290,29 @@ export function App() {
   }
 
   if (screen === 'PLAYING' && activeSession) {
+    const song = activeSession.song;
+    const resolvedOpponent =
+      (song.boundOpponentCharId ? characters.find((c) => c.id === song.boundOpponentCharId) : undefined) ||
+      activeOpponentChar;
+    const resolvedPlayer =
+      (song.boundPlayerCharId ? characters.find((c) => c.id === song.boundPlayerCharId) : undefined) ||
+      activePlayerChar;
+    const resolvedGf =
+      (song.boundGfCharId ? characters.find((c) => c.id === song.boundGfCharId) : undefined) ||
+      activeGfChar;
+    const resolvedStage =
+      (song.boundStageId ? stages.find((st) => st.id === song.boundStageId) : undefined) ||
+      activeStage;
+
     return (
       <GameplayCanvas
         session={activeSession}
         options={options}
-        opponentChar={activeOpponentChar}
-        playerChar={activePlayerChar}
-        gfChar={activeGfChar}
-        customStage={activeStage}
+        opponentChar={resolvedOpponent}
+        playerChar={resolvedPlayer}
+        gfChar={resolvedGf}
+        customStage={resolvedStage}
+        allCharacters={characters}
         onExit={(target) => {
           sharedAudioEngine.stop();
           setActiveSession(null);

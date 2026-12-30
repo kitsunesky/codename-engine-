@@ -1,20 +1,27 @@
 import type {
   CodenameChart,
+  CodenameEvent,
   CodenameMeta,
   CodenameNote,
   CodenameStrumLine,
 } from '../types/codename';
+import { mergeSongEvents, parseEventsJson } from './modBinding';
 
 export interface ParsedModResult {
   meta: CodenameMeta;
   charts: Record<string, CodenameChart>;
+  events: CodenameEvent[];
   detectedFormat: 'codename' | 'legacy-fnf';
   warnings: string[];
+  scriptSource?: string;
+  scriptName?: string;
+  skippedHxScripts: string[];
   stats: {
     difficulties: string[];
     totalNotes: number;
     sustainNotes: number;
     strumLines: number;
+    eventCount: number;
   };
 }
 
@@ -233,11 +240,16 @@ export function parseCodenameChart(raw: unknown): {
 export interface ClassifiedModFiles {
   metaFile: File | null;
   chartFiles: { difficulty: string; file: File }[];
+  eventsFiles: File[];
   instFile: File | null;
   voicesFile: File | null;
   opponentVoicesFile: File | null;
   playerVoicesFile: File | null;
   coverFile: File | null;
+  xmlFiles: File[];
+  imageFiles: File[];
+  jsScriptFiles: File[];
+  hxScriptFiles: File[];
   unrecognized: string[];
 }
 
@@ -245,11 +257,16 @@ export function classifyUploadedFiles(files: FileList | File[]): ClassifiedModFi
   const result: ClassifiedModFiles = {
     metaFile: null,
     chartFiles: [],
+    eventsFiles: [],
     instFile: null,
     voicesFile: null,
     opponentVoicesFile: null,
     playerVoicesFile: null,
     coverFile: null,
+    xmlFiles: [],
+    imageFiles: [],
+    jsScriptFiles: [],
+    hxScriptFiles: [],
     unrecognized: [],
   };
 
@@ -259,7 +276,9 @@ export function classifyUploadedFiles(files: FileList | File[]): ClassifiedModFi
 
     if (lower === 'meta.json' || lower.endsWith('-meta.json')) {
       result.metaFile = file;
-    } else if (lower.endsWith('.json') && !lower.includes('event')) {
+    } else if (lower === 'events.json' || lower.endsWith('-events.json') || (lower.includes('event') && lower.endsWith('.json'))) {
+      result.eventsFiles.push(file);
+    } else if (lower.endsWith('.json')) {
       const base = lower.replace(/\.json$/, '');
       const diff =
         base === 'chart'
@@ -274,6 +293,12 @@ export function classifyUploadedFiles(files: FileList | File[]): ClassifiedModFi
       if (relPath.includes('charts/') || base !== 'meta') {
         result.chartFiles.push({ difficulty: diff, file });
       }
+    } else if (lower.endsWith('.xml')) {
+      result.xmlFiles.push(file);
+    } else if (lower.endsWith('.js') || lower.endsWith('.mjs')) {
+      result.jsScriptFiles.push(file);
+    } else if (lower.endsWith('.hx') || lower.endsWith('.hxs') || lower.endsWith('.hxc')) {
+      result.hxScriptFiles.push(file);
     } else if (/\.(ogg|mp3|wav|m4a)$/.test(lower)) {
       if (lower.startsWith('inst')) {
         result.instFile = file;
@@ -289,10 +314,21 @@ export function classifyUploadedFiles(files: FileList | File[]): ClassifiedModFi
         result.unrecognized.push(file.name);
       }
     } else if (/\.(png|jpg|jpeg|webp)$/.test(lower)) {
-      if (!result.coverFile) result.coverFile = file;
+      result.imageFiles.push(file);
+      if (
+        !result.coverFile &&
+        !relPath.includes('/characters/') &&
+        (lower.includes('cover') || lower.includes('icon') || lower.includes('bg') || lower.includes('stage') || !lower.includes('sprite'))
+      ) {
+        result.coverFile = file;
+      }
     } else {
       result.unrecognized.push(file.name);
     }
+  }
+
+  if (!result.coverFile && result.imageFiles.length > 0) {
+    result.coverFile = result.imageFiles[0];
   }
 
   return result;
@@ -308,13 +344,26 @@ export async function validateAndBuildMod(
     throw new Error('Please provide at least one chart JSON file (e.g., hard.json or chart.json).');
   }
 
-  // Parse charts
+  // Parse standalone events.json file(s)
+  let standaloneEvents: CodenameEvent[] = [];
+  for (const evFile of classified.eventsFiles) {
+    try {
+      const evText = await evFile.text();
+      const parsedEv = parseEventsJson(JSON.parse(evText));
+      standaloneEvents = mergeSongEvents(standaloneEvents, parsedEv);
+    } catch {
+      warnings.push(`Failed to parse events file "${evFile.name}"; skipped.`);
+    }
+  }
+
+  // Parse charts and merge events into every chart
   const charts: Record<string, CodenameChart> = {};
   let detectedFormat: 'codename' | 'legacy-fnf' = 'codename';
   let inferredBpm: number | undefined;
   let totalNotes = 0;
   let sustainNotes = 0;
   let strumLines = 0;
+  let allEvents: CodenameEvent[] = [...standaloneEvents];
 
   for (const item of classified.chartFiles) {
     const text = await item.file.text();
@@ -325,6 +374,10 @@ export async function validateAndBuildMod(
       throw new Error(`Invalid JSON syntax inside "${item.file.name}".`);
     }
     const parsed = parseCodenameChart(json);
+    const mergedChartEvents = mergeSongEvents(parsed.chart.events, standaloneEvents);
+    parsed.chart.events = mergedChartEvents;
+    allEvents = mergeSongEvents(allEvents, mergedChartEvents);
+
     charts[item.difficulty.toLowerCase()] = parsed.chart;
     if (parsed.format === 'legacy-fnf') detectedFormat = 'legacy-fnf';
     if (!inferredBpm && parsed.chart.bpm) inferredBpm = parsed.chart.bpm;
@@ -335,6 +388,29 @@ export async function validateAndBuildMod(
       totalNotes += sl.notes.length;
       sustainNotes += sl.notes.filter((n) => n.sLen > 0).length;
     }
+  }
+
+  // Parse optional JS modchart script (createModScript(game))
+  let scriptSource: string | undefined;
+  let scriptName: string | undefined;
+  for (const jsFile of classified.jsScriptFiles) {
+    const content = await jsFile.text();
+    if (!scriptSource && /createModScript/.test(content)) {
+      scriptSource = content;
+      scriptName = jsFile.name;
+    } else if (!scriptSource) {
+      scriptSource = content;
+      scriptName = jsFile.name;
+      warnings.push(`Attached JS script "${jsFile.name}" (ensure it defines createModScript(game)).`);
+    }
+  }
+
+  // Never silently drop HScript files
+  const skippedHxScripts = classified.hxScriptFiles.map((f) => f.name);
+  if (skippedHxScripts.length > 0) {
+    warnings.push(
+      `Skipped ${skippedHxScripts.length} HScript (.hx) file(s): ${skippedHxScripts.join(', ')}. Port them to a JS createModScript(game) hook to run in browser.`,
+    );
   }
 
   // Parse meta.json (or synthesize one cleanly if omitted)
@@ -372,6 +448,12 @@ export async function validateAndBuildMod(
   const chartDiffs = Object.keys(charts);
   meta.difficulties = chartDiffs;
 
+  // Inherit stage name from first chart if meta didn't define one
+  if (!meta.stage) {
+    const firstChartStage = Object.values(charts).find((c) => c.stage)?.stage;
+    if (firstChartStage) meta.stage = firstChartStage;
+  }
+
   if (!classified.instFile) {
     warnings.push('No Inst audio stem attached — chart will play with visual timeline and optional hitsounds.');
   }
@@ -379,13 +461,18 @@ export async function validateAndBuildMod(
   return {
     meta,
     charts,
+    events: allEvents,
     detectedFormat,
     warnings: Array.from(new Set(warnings)),
+    scriptSource,
+    scriptName,
+    skippedHxScripts,
     stats: {
       difficulties: chartDiffs,
       totalNotes,
       sustainNotes,
       strumLines,
+      eventCount: allEvents.length,
     },
   };
 }

@@ -3,6 +3,7 @@ import { Pause, RotateCcw, ArrowRight, Volume2 } from 'lucide-react';
 import {
   LANE_COLORS,
   formatKeyCode,
+  type CodenameEvent,
   type EngineOptions,
   type GameplayStats,
   type JudgementType,
@@ -11,6 +12,13 @@ import {
   type RuntimeNote,
 } from '../types/codename';
 import { sharedAudioEngine } from '../engine/audioEngine';
+import {
+  compileModScript,
+  matchCharacterAsset,
+  mergeSongEvents,
+  type ModScriptGameApi,
+  type ModScriptHooks,
+} from '../engine/modBinding';
 import {
   JUDGEMENT_CONFIG,
   JUDGEMENT_WINDOWS,
@@ -53,6 +61,7 @@ interface GameplayCanvasProps {
   playerChar?: RuntimeCharacterAsset | null;
   gfChar?: RuntimeCharacterAsset | null;
   customStage?: RuntimeStageAsset | null;
+  allCharacters?: RuntimeCharacterAsset[];
   onExit: (target: PlaySessionConfig['returnTo']) => void;
   onOpenOptions: (category?: 'controls' | null) => void;
   onNextWeekSong?: () => void;
@@ -536,6 +545,7 @@ export function GameplayCanvas({
   playerChar,
   gfChar,
   customStage,
+  allCharacters = [],
   onExit,
   onOpenOptions,
   onNextWeekSong,
@@ -565,6 +575,15 @@ export function GameplayCanvas({
   const [, setHudDurationMs] = useState(30000);
   const [fps, setFps] = useState(60);
   const [isNewBest, setIsNewBest] = useState(false);
+  const [hudAlpha, setHudAlpha] = useState(1);
+  const [activeOppCharState, setActiveOppCharState] = useState<RuntimeCharacterAsset | null>(opponentChar || null);
+  const [activePlayerCharState, setActivePlayerCharState] = useState<RuntimeCharacterAsset | null>(playerChar || null);
+  const [skippedToast, setSkippedToast] = useState<string | null>(() => {
+    const skipped = song.skippedHxScripts;
+    return skipped && skipped.length > 0
+      ? `Skipped ${skipped.length} .hx script(s): ${skipped.slice(0, 2).join(', ')}${skipped.length > 2 ? '…' : ''} (port to JS createModScript(game)).`
+      : null;
+  });
 
   // Mutable high-frequency refs for 60fps loop
   const phaseRef = useRef<PlayPhase>('LOADING');
@@ -590,6 +609,37 @@ export function GameplayCanvas({
   const fpsLastUpdateRef = useRef<number>(0);
   const lastHudSyncRef = useRef<number>(0);
 
+  // Event & camera timeline state
+  const eventQueueRef = useRef<CodenameEvent[]>([]);
+  const nextEventIdxRef = useRef<number>(0);
+  const activeBpmRef = useRef<number>(song.meta.bpm || 120);
+  const beatAccumRef = useRef<number>(0);
+  const lastSongTimeForBeatRef = useRef<number>(0);
+  const camTargetRef = useRef<{ x: number; y: number }>({
+    x: customStage ? customStage.data.startCamPosX : 640,
+    y: customStage ? customStage.data.startCamPosY : 360,
+  });
+  const camPosRef = useRef<{ x: number; y: number }>({
+    x: customStage ? customStage.data.startCamPosX : 640,
+    y: customStage ? customStage.data.startCamPosY : 360,
+  });
+  const baseZoomRef = useRef<number>(customStage ? Math.max(0.45, Math.min(1.6, customStage.data.zoom)) : 1.0);
+  const camZoomRef = useRef<number>(baseZoomRef.current);
+  const hudZoomRef = useRef<number>(1.0);
+  const shakeRef = useRef<{ intensity: number; endAt: number }>({ intensity: 0, endAt: 0 });
+  const noteOffsetsRef = useRef<[number, number][]>([
+    [0, 0],
+    [0, 0],
+    [0, 0],
+    [0, 0],
+  ]);
+  const modScriptHooksRef = useRef<ModScriptHooks | null>(null);
+  const activeOppCharRef = useRef<RuntimeCharacterAsset | null>(opponentChar || null);
+  const activePlayerCharRef = useRef<RuntimeCharacterAsset | null>(playerChar || null);
+  const activeGfCharRef = useRef<RuntimeCharacterAsset | null>(gfChar || null);
+  const allCharactersRef = useRef<RuntimeCharacterAsset[]>(allCharacters);
+  allCharactersRef.current = allCharacters;
+
   optionsRef.current = options;
   phaseRef.current = phase;
   pauseIndexRef.current = pauseIndex;
@@ -598,6 +648,13 @@ export function GameplayCanvas({
   useEffect(() => {
     sharedAudioEngine.applyOptions(options);
   }, [options]);
+
+  // Auto-hide skipped .hx toast after 7 seconds
+  useEffect(() => {
+    if (!skippedToast) return;
+    const id = window.setTimeout(() => setSkippedToast(null), 7000);
+    return () => window.clearTimeout(id);
+  }, [skippedToast]);
 
   // Load stage artwork
   useEffect(() => {
@@ -610,16 +667,32 @@ export function GameplayCanvas({
 
   // Initialize Sparrow / Animate Texture Atlas character animators
   useEffect(() => {
+    activeOppCharRef.current = opponentChar || null;
+    setActiveOppCharState(opponentChar || null);
     oppSparrowRef.current = createCharacterAnimator(opponentChar);
   }, [opponentChar]);
 
   useEffect(() => {
+    activePlayerCharRef.current = playerChar || null;
+    setActivePlayerCharState(playerChar || null);
     playerSparrowRef.current = createCharacterAnimator(playerChar);
   }, [playerChar]);
 
   useEffect(() => {
+    activeGfCharRef.current = gfChar || null;
     gfAnimRef.current = createCharacterAnimator(gfChar);
   }, [gfChar]);
+
+  // Sync stage camera defaults whenever customStage changes
+  useEffect(() => {
+    const defaultZoom = customStage ? Math.max(0.45, Math.min(1.6, customStage.data.zoom)) : 1.0;
+    const cx = customStage ? customStage.data.startCamPosX : 640;
+    const cy = customStage ? customStage.data.startCamPosY : 360;
+    baseZoomRef.current = defaultZoom;
+    camZoomRef.current = defaultZoom;
+    camTargetRef.current = { x: cx, y: cy };
+    camPosRef.current = { x: cx, y: cy };
+  }, [customStage]);
 
   // Preload default Sparrow noteskin, note splashes, countdown graphics & rating/combo/number sprites
   useEffect(() => {
@@ -705,6 +778,124 @@ export function GameplayCanvas({
     lastCountdownStepRef.current = -1;
     setCountdownStep(-1);
 
+    // Reset merged event queue, BPM, camera & modchart state
+    eventQueueRef.current = mergeSongEvents(chart.events, song.events);
+    nextEventIdxRef.current = 0;
+    activeBpmRef.current = song.meta.bpm || 120;
+    beatAccumRef.current = 0;
+    lastSongTimeForBeatRef.current = 0;
+    const defaultZoom = customStage ? Math.max(0.45, Math.min(1.6, customStage.data.zoom)) : 1.0;
+    const startX = customStage ? customStage.data.startCamPosX : 640;
+    const startY = customStage ? customStage.data.startCamPosY : 360;
+    baseZoomRef.current = defaultZoom;
+    camZoomRef.current = defaultZoom;
+    hudZoomRef.current = 1.0;
+    camTargetRef.current = { x: startX, y: startY };
+    camPosRef.current = { x: startX, y: startY };
+    shakeRef.current = { intensity: 0, endAt: 0 };
+    noteOffsetsRef.current = [
+      [0, 0],
+      [0, 0],
+      [0, 0],
+      [0, 0],
+    ];
+    setHudAlpha(1);
+    activeOppCharRef.current = opponentChar || null;
+    activePlayerCharRef.current = playerChar || null;
+    activeGfCharRef.current = gfChar || null;
+    setActiveOppCharState(opponentChar || null);
+    setActivePlayerCharState(playerChar || null);
+    oppSparrowRef.current = createCharacterAnimator(opponentChar);
+    playerSparrowRef.current = createCharacterAnimator(playerChar);
+    gfAnimRef.current = createCharacterAnimator(gfChar);
+
+    // Clean up previous modscript hooks & initialize optional JS createModScript(game)
+    modScriptHooksRef.current?.onDestroy?.();
+    modScriptHooksRef.current = null;
+    if (song.scriptSource) {
+      const compiled = compileModScript(song.scriptSource);
+      if (compiled.factory) {
+        const api: ModScriptGameApi = {
+          songName: song.meta.displayName || song.meta.name,
+          difficulty,
+          getBpm: () => activeBpmRef.current,
+          setBpm: (b) => {
+            if (Number.isFinite(b) && b > 20 && b < 600) activeBpmRef.current = b;
+          },
+          getSongTime: () => sharedAudioEngine.getSongTimeMs(),
+          getBaseZoom: () => baseZoomRef.current,
+          setZoom: (z) => {
+            if (Number.isFinite(z) && z > 0.2 && z < 3) {
+              baseZoomRef.current = z;
+              camZoomRef.current = z;
+            }
+          },
+          addZoom: (gameBump = 0.04, hudBump = 0.025) => {
+            camZoomRef.current += gameBump;
+            hudZoomRef.current += hudBump;
+          },
+          shake: (intensity = 8, durationMs = 240) => {
+            shakeRef.current = {
+              intensity: Math.max(0, Math.min(40, intensity)),
+              endAt: performance.now() + Math.max(50, Math.min(5000, durationMs)),
+            };
+          },
+          setCameraTarget: (x, y) => {
+            camTargetRef.current = { x, y };
+          },
+          focusCharacter: (slot) => {
+            const s = String(slot).toLowerCase();
+            if (s === '0' || s === 'dad' || s === 'opponent') {
+              camTargetRef.current = {
+                x: customStage ? customStage.data.startCamPosX - 150 : 480,
+                y: customStage ? customStage.data.startCamPosY - 10 : 340,
+              };
+            } else if (s === '1' || s === 'bf' || s === 'boyfriend' || s === 'player') {
+              camTargetRef.current = {
+                x: customStage ? customStage.data.startCamPosX + 150 : 800,
+                y: customStage ? customStage.data.startCamPosY + 10 : 380,
+              };
+            } else {
+              camTargetRef.current = {
+                x: customStage ? customStage.data.startCamPosX : 640,
+                y: customStage ? customStage.data.startCamPosY : 360,
+              };
+            }
+          },
+          playAnim: (slot, animName, force = true) => {
+            const s = String(slot).toLowerCase();
+            if (s === '0' || s === 'dad' || s === 'opponent') {
+              oppAnimRef.current = { pose: 'idle', poseUntil: performance.now() + 650 };
+              oppSparrowRef.current?.playAnim(animName, force);
+            } else if (s === '2' || s === 'gf' || s === 'girlfriend') {
+              gfAnimRef.current?.playAnim(animName, force);
+            } else {
+              playerAnimRef.current = { pose: 'idle', poseUntil: performance.now() + 650 };
+              playerSparrowRef.current?.playAnim(animName, force);
+            }
+          },
+          setHudAlpha: (alpha) => setHudAlpha(Math.max(0, Math.min(1, alpha))),
+          setNoteOffset: (lane, x, y) => {
+            if (lane >= 0 && lane <= 3) noteOffsetsRef.current[lane] = [x, y];
+          },
+          log: (...args) => {
+            console.info(`[ModScript:${song.meta.name}]`, ...args);
+          },
+        };
+        try {
+          const hooks = compiled.factory(api);
+          if (hooks && typeof hooks === 'object') {
+            modScriptHooksRef.current = hooks;
+            hooks.onCreate?.();
+          }
+        } catch (err) {
+          console.warn('[ModScript] Runtime error during createModScript:', err);
+        }
+      } else if (compiled.error) {
+        setSkippedToast(`JS Modchart error: ${compiled.error}`);
+      }
+    }
+
     try {
       const loadStart = performance.now();
       const [loaded] = await Promise.all([
@@ -734,11 +925,13 @@ export function GameplayCanvas({
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'Unable to decode audio stems for this track.');
     }
-  }, [buildRuntimeNotes, chart, song]);
+  }, [buildRuntimeNotes, chart, customStage, difficulty, gfChar, opponentChar, playerChar, song]);
 
   useEffect(() => {
     startSongFlow();
     return () => {
+      modScriptHooksRef.current?.onDestroy?.();
+      modScriptHooksRef.current = null;
       sharedAudioEngine.stop();
       if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
     };
@@ -775,9 +968,10 @@ export function GameplayCanvas({
         groupCenterX = isPlayer ? playerCenter : oppCenter;
       }
 
+      const [offX, offY] = isPlayer ? noteOffsetsRef.current[lane] : [0, 0];
       const startX = groupCenterX - totalLaneWidth / 2 + spacing / 2;
-      const x = startX + lane * spacing;
-      const y = opts.downscroll ? height - Math.max(122, height * 0.19) : Math.max(96, height * 0.155);
+      const x = startX + lane * spacing + offX;
+      const y = (opts.downscroll ? height - Math.max(122, height * 0.19) : Math.max(96, height * 0.155)) + offY;
 
       return { x, y, arrowSize, spacing, groupCenterX, totalLaneWidth };
     },
@@ -837,12 +1031,14 @@ export function GameplayCanvas({
         if (judgement === 'sick') {
           spawnHitSplash(x, y, lane, judgement);
         }
+        modScriptHooksRef.current?.onNoteHit?.(lane, judgement);
       } else if (!optionsRef.current.ghostTapping) {
         statsRef.current = applyGhostMiss(statsRef.current);
         sharedAudioEngine.setVocalMute(true);
         playerAnimRef.current = { pose: 'miss', poseUntil: performance.now() + 300 };
         const missAnim = ['singLEFTmiss', 'singDOWNmiss', 'singUPmiss', 'singRIGHTmiss'][lane];
         playerSparrowRef.current?.playAnim(missAnim, true);
+        modScriptHooksRef.current?.onNoteMiss?.(lane);
       }
     },
     [getReceptorCoords, spawnHitSplash],
@@ -1055,13 +1251,114 @@ export function GameplayCanvas({
         currentPhase === 'PLAYING' || currentPhase === 'PAUSED'
           ? sharedAudioEngine.getSongTimeMs() - opts.audioOffsetMs
           : 0;
-      const beatPhase = currentPhase === 'PLAYING' ? Math.max(0, songTime) / beatMs : now / beatMs;
+      if (currentPhase === 'PLAYING') {
+        const dtSongMs = Math.max(0, songTime - lastSongTimeForBeatRef.current);
+        lastSongTimeForBeatRef.current = songTime;
+        const currentBeatMs = (60 / Math.max(20, activeBpmRef.current)) * 1000;
+        beatAccumRef.current += dtSongMs / currentBeatMs;
+      }
+      const beatPhase = currentPhase === 'PLAYING' ? beatAccumRef.current : now / beatMs;
       const beatPulse = Math.pow(Math.max(0, 1 - (beatPhase % 1) * 2.2), 2);
       const scrollSpeed = opts.overrideScrollSpeed ? opts.scrollSpeed : chart.scrollSpeed || 2.6;
       const pxPerMs = scrollSpeed * scrollBasePxPerMs;
 
       // Gameplay logic updates
       if (currentPhase === 'PLAYING') {
+        // Execute sorted Codename Engine event queue synced to songTime
+        const q = eventQueueRef.current;
+        while (nextEventIdxRef.current < q.length && songTime >= q[nextEventIdxRef.current].time) {
+          const ev = q[nextEventIdxRef.current++];
+          const evName = ev.name.toLowerCase();
+          const p = ev.params || [];
+
+          if (evName === 'camera movement' || evName === 'cam move' || evName === 'camera target') {
+            const rawTarget = String(p[0] ?? '0').toLowerCase();
+            if (rawTarget === '0' || rawTarget === 'dad' || rawTarget === 'opponent') {
+              camTargetRef.current = {
+                x: customStage ? customStage.data.startCamPosX - 150 : 480,
+                y: customStage ? customStage.data.startCamPosY - 10 : 340,
+              };
+            } else if (rawTarget === '1' || rawTarget === 'bf' || rawTarget === 'boyfriend' || rawTarget === 'player') {
+              camTargetRef.current = {
+                x: customStage ? customStage.data.startCamPosX + 150 : 800,
+                y: customStage ? customStage.data.startCamPosY + 10 : 380,
+              };
+            } else {
+              camTargetRef.current = {
+                x: customStage ? customStage.data.startCamPosX : 640,
+                y: customStage ? customStage.data.startCamPosY : 360,
+              };
+            }
+          } else if (evName === 'add camera zoom' || evName === 'camera zoom' || evName === 'add zoom') {
+            const bump = Number(p[0]);
+            const amount = Number.isFinite(bump) ? bump : 0.045;
+            const target = String(p[1] ?? '').toLowerCase();
+            if (target === 'hud' || target === 'camhud') {
+              hudZoomRef.current += amount;
+            } else if (target === 'game' || target === 'camgame') {
+              camZoomRef.current += amount;
+            } else {
+              camZoomRef.current += amount;
+              hudZoomRef.current += amount * 0.55;
+            }
+          } else if (evName === 'bpm change' || evName === 'bpm change start') {
+            const nextBpm = Number(p[0]);
+            if (Number.isFinite(nextBpm) && nextBpm > 20 && nextBpm < 600) {
+              activeBpmRef.current = nextBpm;
+            }
+          } else if (evName === 'screen shake' || evName === 'camera shake' || evName === 'shake') {
+            const intensity = Number(p[0]);
+            const durRaw = Number(p[1]);
+            const durMs = Number.isFinite(durRaw) ? (durRaw <= 10 ? durRaw * 1000 : durRaw) : 260;
+            shakeRef.current = {
+              intensity: Number.isFinite(intensity) ? Math.max(0, Math.min(42, intensity)) : 10,
+              endAt: now + Math.max(50, Math.min(5000, durMs)),
+            };
+          } else if (evName === 'play animation' || evName === 'play anim') {
+            const target = String(p[0] ?? 'bf').toLowerCase();
+            const animName = String(p[1] ?? 'hey');
+            const force = p[2] !== false;
+            if (target === '0' || target === 'dad' || target === 'opponent') {
+              oppAnimRef.current = { pose: 'idle', poseUntil: now + 700 };
+              oppSparrowRef.current?.playAnim(animName, force);
+            } else if (target === '2' || target === 'gf' || target === 'girlfriend') {
+              gfAnimRef.current?.playAnim(animName, force);
+            } else {
+              playerAnimRef.current = { pose: 'idle', poseUntil: now + 700 };
+              playerSparrowRef.current?.playAnim(animName, force);
+            }
+          } else if (evName === 'change character' || evName === 'swap character') {
+            const slot = String(p[0] ?? '0').toLowerCase();
+            const nextName = String(p[1] ?? '');
+            const found = matchCharacterAsset(nextName, allCharactersRef.current) as RuntimeCharacterAsset | undefined;
+            if (found) {
+              if (slot === '0' || slot === 'dad' || slot === 'opponent') {
+                activeOppCharRef.current = found;
+                setActiveOppCharState(found);
+                oppSparrowRef.current = createCharacterAnimator(found);
+              } else if (slot === '2' || slot === 'gf' || slot === 'girlfriend') {
+                activeGfCharRef.current = found;
+                gfAnimRef.current = createCharacterAnimator(found);
+              } else {
+                activePlayerCharRef.current = found;
+                setActivePlayerCharState(found);
+                playerSparrowRef.current = createCharacterAnimator(found);
+              }
+            }
+          }
+
+          try {
+            modScriptHooksRef.current?.onEvent?.(ev);
+          } catch (err) {
+            console.warn('[ModScript] onEvent error:', err);
+          }
+        }
+
+        try {
+          modScriptHooksRef.current?.onUpdate?.(dtSec, songTime);
+        } catch (err) {
+          console.warn('[ModScript] onUpdate error:', err);
+        }
         for (const n of notesRef.current) {
           // Opponent / Auto notes
           if (!n.isPlayer) {
@@ -1192,16 +1489,38 @@ export function GameplayCanvas({
         oppHitFlashRef.current[i] = Math.max(0, oppHitFlashRef.current[i] - dtSec * 4.8);
       }
 
+      // Smooth camera position, zoom recovery & screen shake
+      const lerpAlpha = Math.min(1, dtSec * 4.5);
+      camPosRef.current.x += (camTargetRef.current.x - camPosRef.current.x) * lerpAlpha;
+      camPosRef.current.y += (camTargetRef.current.y - camPosRef.current.y) * lerpAlpha;
+      camZoomRef.current += (baseZoomRef.current - camZoomRef.current) * Math.min(1, dtSec * 5.2);
+      hudZoomRef.current += (1.0 - hudZoomRef.current) * Math.min(1, dtSec * 5.6);
+
+      let shakeX = 0;
+      let shakeY = 0;
+      if (now < shakeRef.current.endAt && shakeRef.current.intensity > 0) {
+        const remain = Math.min(1, (shakeRef.current.endAt - now) / 240);
+        const amp = shakeRef.current.intensity * remain;
+        shakeX = (Math.random() * 2 - 1) * amp;
+        shakeY = (Math.random() * 2 - 1) * amp;
+      }
+
       // ---------- DRAW STAGE ----------
       ctx.fillStyle = '#0E1015';
       ctx.fillRect(0, 0, cw, ch);
 
-      // Subtle beat-synced camera zoom
+      // Subtle beat-synced camera zoom + smooth event camera pan + shake
       const zoomBoost = beatPulse * 0.024 * opts.beatZoomIntensity;
+      const camZoomScale = camZoomRef.current / Math.max(0.45, baseZoomRef.current);
+      const panBaseX = customStage ? customStage.data.startCamPosX : 640;
+      const panBaseY = customStage ? customStage.data.startCamPosY : 360;
+      const panOffsetX = (panBaseX - camPosRef.current.x) * 0.35;
+      const panOffsetY = (panBaseY - camPosRef.current.y) * 0.25;
+
       ctx.save();
-      ctx.translate(cw / 2, ch / 2);
-      ctx.scale(1 + zoomBoost, 1 + zoomBoost);
-      ctx.translate(-cw / 2, -ch / 2);
+      ctx.translate(cw / 2 + shakeX, ch / 2 + shakeY);
+      ctx.scale(camZoomScale + zoomBoost, camZoomScale + zoomBoost);
+      ctx.translate(-cw / 2 + panOffsetX, -ch / 2 + panOffsetY);
 
       // Beat-triggered idle dance & frame advance
       const beatIndex = Math.floor(beatPhase);
@@ -1210,6 +1529,13 @@ export function GameplayCanvas({
         if (now >= oppAnimRef.current.poseUntil) oppSparrowRef.current?.dance();
         if (now >= playerAnimRef.current.poseUntil) playerSparrowRef.current?.dance();
         gfAnimRef.current?.dance();
+        if (currentPhase === 'PLAYING') {
+          try {
+            modScriptHooksRef.current?.onBeat?.(beatIndex);
+          } catch (err) {
+            console.warn('[ModScript] onBeat error:', err);
+          }
+        }
       }
       oppSparrowRef.current?.update(dtSec);
       playerSparrowRef.current?.update(dtSec);
@@ -1217,11 +1543,11 @@ export function GameplayCanvas({
 
       // Background illustration OR custom parsed stage.xml layers
       if (customStage) {
-        const stScale = (cw / 1280) * Math.min(1.25, customStage.data.zoom);
+        const stScale = (cw / 1280) * Math.min(1.35, baseZoomRef.current);
         ctx.save();
         ctx.translate(cw / 2, ch / 2);
         ctx.scale(stScale, stScale);
-        ctx.translate(-customStage.data.startCamPosX, -customStage.data.startCamPosY);
+        ctx.translate(-camPosRef.current.x, -camPosRef.current.y);
         for (const el of customStage.data.elements) {
           ctx.save();
           ctx.globalAlpha = el.alpha;
@@ -1287,24 +1613,28 @@ export function GameplayCanvas({
       // Preserve canonical FNF height ratios between Dad (~767px), GF (~668px), and BF (~412px)
       const fnfUnitScale = maxCharRefH > 320 ? Math.min(0.62, 430 / maxCharRefH) : 0.92;
 
-      if (gfAnimRef.current && gfChar) {
-        const gfScale = gfChar.data.scale * charScale * fnfUnitScale * 0.94;
+      const curGfChar = activeGfCharRef.current;
+      const curOppChar = activeOppCharRef.current;
+      const curPlayerChar = activePlayerCharRef.current;
+
+      if (gfAnimRef.current && curGfChar) {
+        const gfScale = curGfChar.data.scale * charScale * fnfUnitScale * 0.94;
         gfAnimRef.current.draw(ctx, cw * 0.5, stageFloorY - 24 * charScale, {
-          flipX: gfChar.data.flipX,
+          flipX: curGfChar.data.flipX,
           scale: gfScale,
-          antialiasing: gfChar.data.antialiasing,
+          antialiasing: curGfChar.data.antialiasing,
         });
       } else {
         drawBoombox(ctx, cw * 0.5, stageFloorY - 12 * charScale, charScale * 0.9, beatPhase);
       }
 
-      if (oppSparrowRef.current && opponentChar) {
+      if (oppSparrowRef.current && curOppChar) {
         const oppRef = oppSparrowRef.current.getReferenceHeight();
         const oppFit = oppRef > 320 ? fnfUnitScale : 0.92;
         oppSparrowRef.current.draw(ctx, cw * 0.25, stageFloorY, {
-          flipX: opponentChar.data.flipX,
-          scale: opponentChar.data.scale * charScale * oppFit,
-          antialiasing: opponentChar.data.antialiasing,
+          flipX: curOppChar.data.flipX,
+          scale: curOppChar.data.scale * charScale * oppFit,
+          antialiasing: curOppChar.data.antialiasing,
         });
       } else {
         drawPerformer(
@@ -1320,19 +1650,27 @@ export function GameplayCanvas({
         );
       }
 
-      if (playerSparrowRef.current && playerChar) {
+      if (playerSparrowRef.current && curPlayerChar) {
         const plyRef = playerSparrowRef.current.getReferenceHeight();
         const plyFit = plyRef > 320 ? fnfUnitScale : 0.92;
         playerSparrowRef.current.draw(ctx, cw * 0.75, stageFloorY, {
-          flipX: !playerChar.data.flipX,
-          scale: playerChar.data.scale * charScale * plyFit,
-          antialiasing: playerChar.data.antialiasing,
+          flipX: !curPlayerChar.data.flipX,
+          scale: curPlayerChar.data.scale * charScale * plyFit,
+          antialiasing: curPlayerChar.data.antialiasing,
         });
       } else {
         drawPerformer(ctx, cw * 0.75, stageFloorY, charScale, true, beatPhase, playerAnimRef.current, now, '#00C8E6');
       }
 
       ctx.restore();
+
+      // Apply subtle HUD zoom bump from Add Camera Zoom events
+      ctx.save();
+      if (Math.abs(hudZoomRef.current - 1) > 0.001) {
+        ctx.translate(cw / 2, ch / 2);
+        ctx.scale(hudZoomRef.current, hudZoomRef.current);
+        ctx.translate(-cw / 2, -ch / 2);
+      }
 
       // ---------- DRAW LANE UNDERLAYS ----------
       if (opts.laneUnderlayOpacity > 0) {
@@ -1615,6 +1953,7 @@ export function GameplayCanvas({
         }
       }
 
+      ctx.restore();
       rafRef.current = requestAnimationFrame(tick);
     };
 
@@ -1654,12 +1993,20 @@ export function GameplayCanvas({
         </button>
       </div>
 
+      {/* Discreet skipped .hx HScript toast notice */}
+      {skippedToast && (
+        <div className="fixed bottom-4 right-4 z-30 max-w-sm rounded-lg border border-amber-500/40 bg-black/82 px-3.5 py-2.5 text-xs text-amber-200 backdrop-blur-sm shadow-lg">
+          {skippedToast}
+        </div>
+      )}
+
       {/* Codename Engine Health Bar & Accuracy/Misses/Score Telemetry
           (Top when Downscroll is enabled; Bottom in Upscroll) */}
       <div
-        className={`pointer-events-none fixed inset-x-0 z-20 flex flex-col items-center px-6 ${
+        className={`pointer-events-none fixed inset-x-0 z-20 flex flex-col items-center px-6 transition-opacity duration-150 ${
           options.downscroll ? 'top-6' : 'bottom-4'
         }`}
+        style={{ opacity: hudAlpha }}
       >
         <div className="flex w-full max-w-[601px] flex-col items-center">
           {/* Telemetry row sits directly ABOVE the health bar in downscroll, BELOW in upscroll */}
@@ -1683,14 +2030,14 @@ export function GameplayCanvas({
                 className="h-full transition-[width] duration-75"
                 style={{
                   width: `${100 - healthPct}%`,
-                  backgroundColor: opponentChar?.data.color || song.accentColor || '#AF66CE',
+                  backgroundColor: activeOppCharState?.data.color || opponentChar?.data.color || song.accentColor || '#AF66CE',
                 }}
               />
               <div
                 className="h-full transition-[width] duration-75"
                 style={{
                   width: `${healthPct}%`,
-                  backgroundColor: playerChar?.data.color || '#31B0D1',
+                  backgroundColor: activePlayerCharState?.data.color || playerChar?.data.color || '#31B0D1',
                 }}
               />
             </div>

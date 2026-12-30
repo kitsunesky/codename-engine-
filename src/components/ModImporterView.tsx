@@ -1,17 +1,20 @@
 import { useRef, useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   CheckCircle2,
+  Code2,
   Download,
   FileAudio,
   FileJson,
   FolderOpen,
   Image as ImageIcon,
   Play,
+  Sparkles,
   Trash2,
   Upload,
 } from 'lucide-react';
-import type { SongEntry, StoredModRecord } from '../types/codename';
+import type { ModImportReport, SongEntry, StoredModRecord } from '../types/codename';
 import {
   buildSampleModFiles,
   classifyUploadedFiles,
@@ -19,6 +22,13 @@ import {
   type ClassifiedModFiles,
   type ParsedModResult,
 } from '../engine/codenameParser';
+import {
+  parseCharacterXml,
+  parseSparrowXml,
+  parseStageXml,
+} from '../engine/codenameXmlParser';
+import { matchCharacterAsset, matchStageAsset } from '../engine/modBinding';
+import { saveCharacterAsset, saveStageAsset } from '../engine/assetStorage';
 import { saveModToDB } from '../engine/storage';
 import { COVER_DEMO_TRACK, STAGE_NEON_ALLEY_BG } from '../data/demoTrack';
 import { sharedAudioEngine } from '../engine/audioEngine';
@@ -66,11 +76,16 @@ function downloadTextFile(filename: string, content: string): void {
 const EMPTY_FILES: ClassifiedModFiles = {
   metaFile: null,
   chartFiles: [],
+  eventsFiles: [],
   instFile: null,
   voicesFile: null,
   opponentVoicesFile: null,
   playerVoicesFile: null,
   coverFile: null,
+  xmlFiles: [],
+  imageFiles: [],
+  jsScriptFiles: [],
+  hxScriptFiles: [],
   unrecognized: [],
 };
 
@@ -104,6 +119,7 @@ export function ModImporterView({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const [lastReport, setLastReport] = useState<ModImportReport | null>(null);
 
   const processFiles = async (incoming: FileList | File[], merge = false) => {
     setErrorMsg(null);
@@ -122,11 +138,16 @@ export function ModImporterView({
                   ...nextClass.chartFiles,
                 ]
               : staged.chartFiles,
+          eventsFiles: [...staged.eventsFiles, ...nextClass.eventsFiles],
           instFile: nextClass.instFile || staged.instFile,
           voicesFile: nextClass.voicesFile || staged.voicesFile,
           opponentVoicesFile: nextClass.opponentVoicesFile || staged.opponentVoicesFile,
           playerVoicesFile: nextClass.playerVoicesFile || staged.playerVoicesFile,
           coverFile: nextClass.coverFile || staged.coverFile,
+          xmlFiles: [...staged.xmlFiles, ...nextClass.xmlFiles],
+          imageFiles: [...staged.imageFiles, ...nextClass.imageFiles],
+          jsScriptFiles: [...staged.jsScriptFiles, ...nextClass.jsScriptFiles],
+          hxScriptFiles: [...staged.hxScriptFiles, ...nextClass.hxScriptFiles],
           unrecognized: [...staged.unrecognized, ...nextClass.unrecognized],
         }
       : nextClass;
@@ -152,17 +173,149 @@ export function ModImporterView({
     setSaving(true);
     setErrorMsg(null);
     try {
+      const reportWarnings = [...parsed.warnings];
+      const charAtlasXmlBySlug = new Map<string, string>();
+      const imageBlobBySlug = new Map<string, Blob>();
+      for (const imgFile of staged.imageFiles) {
+        const slug = imgFile.name.toLowerCase().replace(/\.(png|jpg|jpeg|webp)$/i, '');
+        imageBlobBySlug.set(slug, imgFile);
+      }
+
+      const pendingCharXmls: { slug: string; text: string }[] = [];
+      const pendingStageXmls: { slug: string; text: string }[] = [];
+
+      for (const xmlFile of staged.xmlFiles) {
+        const text = await xmlFile.text();
+        const slug = xmlFile.name.toLowerCase().replace(/\.xml$/i, '');
+        if (/<character[\s>]/i.test(text)) {
+          pendingCharXmls.push({ slug, text });
+        } else if (/<stage[\s>]/i.test(text)) {
+          pendingStageXmls.push({ slug, text });
+        } else if (/<TextureAtlas[\s>]/i.test(text)) {
+          charAtlasXmlBySlug.set(slug, text);
+        }
+      }
+
+      const newlyAddedChars: { id: string; name: string; data: { name: string } }[] = [];
+      for (const ch of pendingCharXmls) {
+        try {
+          const data = parseCharacterXml(ch.text, ch.slug);
+          const sprKey = (data.sprite || ch.slug).toLowerCase();
+          const atlasXmlText = charAtlasXmlBySlug.get(sprKey) || charAtlasXmlBySlug.get(ch.slug);
+          const imageBlob = imageBlobBySlug.get(sprKey) || imageBlobBySlug.get(ch.slug);
+          const atlasData = atlasXmlText ? parseSparrowXml(atlasXmlText) : undefined;
+          const charId = `mod-char-${ch.slug}-${Date.now()}-${newlyAddedChars.length}`;
+          await saveCharacterAsset({
+            id: charId,
+            name: data.name,
+            xmlText: ch.text,
+            data,
+            atlasXmlText,
+            atlasData,
+            imageBlob,
+            hasAtlas: Boolean(atlasData && imageBlob),
+            importedAt: new Date().toISOString(),
+          });
+          newlyAddedChars.push({ id: charId, name: data.name, data });
+        } catch {
+          reportWarnings.push(`Skipped invalid bundled character XML: ${ch.slug}.xml.`);
+        }
+      }
+
+      const newlyAddedStages: { id: string; name: string; data: { name: string } }[] = [];
+      for (const st of pendingStageXmls) {
+        try {
+          const data = parseStageXml(st.text, st.slug);
+          const spritesObj: Record<string, Blob> = {};
+          const atlasesObj: Record<string, string> = {};
+          for (const el of data.elements) {
+            if (el.kind === 'sprite' && el.sprite) {
+              const key = el.sprite.toLowerCase().replace(/\.(png|jpg|jpeg|webp)$/i, '');
+              if (imageBlobBySlug.has(key)) spritesObj[key] = imageBlobBySlug.get(key)!;
+              if (charAtlasXmlBySlug.has(key)) atlasesObj[key] = charAtlasXmlBySlug.get(key)!;
+            }
+          }
+          const stageId = `mod-stage-${st.slug}-${Date.now()}-${newlyAddedStages.length}`;
+          await saveStageAsset({
+            id: stageId,
+            name: data.name,
+            xmlText: st.text,
+            data,
+            sprites: spritesObj,
+            spriteAtlases: atlasesObj,
+            importedAt: new Date().toISOString(),
+          });
+          newlyAddedStages.push({ id: stageId, name: data.name, data });
+        } catch {
+          reportWarnings.push(`Skipped invalid bundled stage XML: ${st.slug}.xml.`);
+        }
+      }
+
+      if (newlyAddedChars.length > 0 || newlyAddedStages.length > 0) {
+        await onAssetsChanged();
+      }
+
+      // Auto-match bundled/library characters & stage to this song record
+      const allCandidateChars = [...newlyAddedChars, ...characters];
+      const allCandidateStages = [...newlyAddedStages, ...stages];
+
+      const primaryChart = parsed.charts.hard || parsed.charts.normal || Object.values(parsed.charts)[0];
+      const oppReq = primaryChart?.strumLines.find((s) => s.type === 0)?.characters?.[0];
+      const plyReq = primaryChart?.strumLines.find((s) => s.type === 1)?.characters?.[0];
+      const gfReq = primaryChart?.strumLines.find((s) => s.type === 2)?.characters?.[0];
+      const stageReq = parsed.meta.stage || primaryChart?.stage;
+
+      const matchedOpp = matchCharacterAsset(oppReq, allCandidateChars);
+      const matchedPly = matchCharacterAsset(plyReq, allCandidateChars);
+      const matchedGf = matchCharacterAsset(gfReq, allCandidateChars);
+      const matchedStage =
+        matchStageAsset(stageReq, allCandidateStages) ||
+        (newlyAddedStages.length === 1 ? newlyAddedStages[0] : undefined);
+
+      const audioStems: string[] = [];
+      if (staged.instFile) audioStems.push(staged.instFile.name);
+      if (staged.voicesFile) audioStems.push(staged.voicesFile.name);
+      if (staged.opponentVoicesFile) audioStems.push(staged.opponentVoicesFile.name);
+      if (staged.playerVoicesFile) audioStems.push(staged.playerVoicesFile.name);
+
+      const matchedCharacters: ModImportReport['matchedCharacters'] = [];
+      if (oppReq) matchedCharacters.push({ slot: 'opponent', requested: oppReq, matched: matchedOpp?.name });
+      if (plyReq) matchedCharacters.push({ slot: 'player', requested: plyReq, matched: matchedPly?.name });
+      if (gfReq) matchedCharacters.push({ slot: 'gf', requested: gfReq, matched: matchedGf?.name });
+
+      const report: ModImportReport = {
+        charts: Object.keys(parsed.charts),
+        audioStems,
+        hasCoverArt: Boolean(staged.coverFile),
+        stageName: matchedStage?.name || stageReq,
+        stageMatched: Boolean(matchedStage),
+        matchedCharacters,
+        eventCount: parsed.events.length,
+        jsScriptName: parsed.scriptName,
+        skippedHxScripts: parsed.skippedHxScripts,
+        warnings: reportWarnings,
+      };
+
       const id = `mod-${parsed.meta.name.toLowerCase().replace(/[^a-z0-9-_]+/g, '-')}-${Date.now()}`;
       const record: StoredModRecord = {
         id,
         source: 'mod',
         meta: parsed.meta,
         charts: parsed.charts,
+        events: parsed.events,
         stageBackgroundUrl: STAGE_NEON_ALLEY_BG,
         coverArtUrl: COVER_DEMO_TRACK,
         accentColor: parsed.meta.color || '#F5A623',
         description: `Imported ${parsed.detectedFormat === 'codename' ? 'Codename Engine' : 'converted FNF'} chart package.`,
         importedAt: new Date().toISOString(),
+        boundStageId: matchedStage?.id,
+        boundOpponentCharId: matchedOpp?.id,
+        boundPlayerCharId: matchedPly?.id,
+        boundGfCharId: matchedGf?.id,
+        scriptSource: parsed.scriptSource,
+        scriptName: parsed.scriptName,
+        skippedHxScripts: parsed.skippedHxScripts,
+        importReport: report,
         audioInfo: {
           hasInst: Boolean(staged.instFile),
           hasVoices: Boolean(staged.voicesFile),
@@ -183,20 +336,32 @@ export function ModImporterView({
       await saveModToDB(record);
 
       const coverUrl = staged.coverFile ? URL.createObjectURL(staged.coverFile) : COVER_DEMO_TRACK;
+      // Use uploaded cover/stage artwork as background when no stage XML was matched
+      const stageBgUrl = matchedStage ? STAGE_NEON_ALLEY_BG : coverUrl || STAGE_NEON_ALLEY_BG;
       const entry: SongEntry = {
         id: record.id,
         source: 'mod',
         meta: record.meta,
         charts: record.charts,
-        stageBackgroundUrl: record.stageBackgroundUrl,
+        events: record.events,
+        stageBackgroundUrl: stageBgUrl,
         coverArtUrl: coverUrl,
         accentColor: record.accentColor,
         description: record.description,
         importedAt: record.importedAt,
+        boundStageId: record.boundStageId,
+        boundOpponentCharId: record.boundOpponentCharId,
+        boundPlayerCharId: record.boundPlayerCharId,
+        boundGfCharId: record.boundGfCharId,
+        scriptSource: record.scriptSource,
+        scriptName: record.scriptName,
+        skippedHxScripts: record.skippedHxScripts,
+        importReport: report,
         audioInfo: record.audioInfo,
       };
 
       onModImported(entry);
+      setLastReport(report);
       sharedAudioEngine.playMenuSfx('confirm');
       setSuccessMsg(`Imported "${entry.meta.displayName || entry.meta.name}" into your local library.`);
       setStaged(EMPTY_FILES);
@@ -376,7 +541,7 @@ export function ModImporterView({
               ref={fileInputRef}
               type="file"
               multiple
-              accept=".json,.ogg,.mp3,.wav,.m4a,.png,.jpg,.jpeg,.webp"
+              accept=".json,.xml,.js,.mjs,.hx,.hxs,.hxc,.ogg,.mp3,.wav,.m4a,.png,.jpg,.jpeg,.webp"
               className="hidden"
               onChange={(e) => {
                 if (e.target.files?.length) processFiles(e.target.files, true);
@@ -464,10 +629,34 @@ export function ModImporterView({
               <div className="flex items-center justify-between py-2.5">
                 <div className="flex items-center gap-2.5 text-slate-200">
                   <ImageIcon className="h-4 w-4 text-slate-400" />
-                  <span>Cover Art</span>
+                  <span>Cover Art / Images</span>
                 </div>
                 <span className="font-mono-tabular text-xs text-slate-400 truncate max-w-[220px]">
-                  {staged.coverFile ? staged.coverFile.name : 'Optional (uses default)'}
+                  {staged.coverFile
+                    ? `${staged.coverFile.name}${staged.imageFiles.length > 1 ? ` (+${staged.imageFiles.length - 1})` : ''}`
+                    : 'Optional (uses default)'}
+                </span>
+              </div>
+
+              <div className="flex items-center justify-between py-2.5">
+                <div className="flex items-center gap-2.5 text-slate-200">
+                  <Sparkles className="h-4 w-4 text-slate-400" />
+                  <span>Events &amp; XML Assets</span>
+                </div>
+                <span className="font-mono-tabular text-xs text-slate-400 truncate max-w-[240px]">
+                  {staged.eventsFiles.length} events.json · {staged.xmlFiles.length} XML
+                </span>
+              </div>
+
+              <div className="flex items-center justify-between py-2.5">
+                <div className="flex items-center gap-2.5 text-slate-200">
+                  <Code2 className="h-4 w-4 text-slate-400" />
+                  <span>Scripts (.js / .hx)</span>
+                </div>
+                <span className="font-mono-tabular text-xs text-slate-400 truncate max-w-[240px]">
+                  {staged.jsScriptFiles.length > 0 || staged.hxScriptFiles.length > 0
+                    ? `${staged.jsScriptFiles.length} JS · ${staged.hxScriptFiles.length} .hx (skipped)`
+                    : 'Optional'}
                 </span>
               </div>
             </div>
@@ -487,6 +676,66 @@ export function ModImporterView({
             <div className="flex items-start gap-3 rounded-xl border border-emerald-500/35 bg-emerald-500/10 p-4 text-sm text-emerald-300">
               <CheckCircle2 className="h-5 w-5 shrink-0 mt-0.5" />
               <span>{successMsg}</span>
+            </div>
+          )}
+
+          {lastReport && (
+            <div className="rounded-xl border border-white/12 bg-[#161A24] p-5 text-xs">
+              <div className="flex items-center justify-between border-b border-white/8 pb-2.5 mb-3">
+                <span className="font-semibold text-white">Last Import Report</span>
+                <span className="font-mono text-emerald-400">
+                  {lastReport.eventCount} events
+                </span>
+              </div>
+              <div className="space-y-1.5 text-slate-300">
+                <div>
+                  <span className="text-slate-500">Charts:</span>{' '}
+                  <span className="font-mono capitalize">{lastReport.charts.join(', ')}</span>
+                </div>
+                <div>
+                  <span className="text-slate-500">Audio:</span>{' '}
+                  <span className="font-mono">
+                    {lastReport.audioStems.length > 0 ? lastReport.audioStems.join(', ') : 'None (visual mode)'}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-500">Stage:</span>{' '}
+                  <span className={lastReport.stageMatched ? 'text-emerald-300 font-semibold' : 'text-slate-400'}>
+                    {lastReport.stageMatched
+                      ? `${lastReport.stageName} (bound)`
+                      : lastReport.hasCoverArt
+                        ? 'Using bundled cover/background art'
+                        : lastReport.stageName
+                          ? `${lastReport.stageName} (unmatched)`
+                          : 'Default stage'}
+                  </span>
+                </div>
+                {lastReport.matchedCharacters.length > 0 && (
+                  <div className="flex flex-wrap gap-x-3 gap-y-1 pt-1">
+                    {lastReport.matchedCharacters.map((ch) => (
+                      <span key={`${ch.slot}-${ch.requested}`}>
+                        <span className="text-slate-500 capitalize">{ch.slot}:</span>{' '}
+                        <span className={ch.matched ? 'text-emerald-300' : 'text-amber-300'}>
+                          {ch.matched ? `${ch.matched} ✓` : `${ch.requested} (fallback)`}
+                        </span>
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {lastReport.jsScriptName && (
+                  <div className="text-cyan-300">
+                    JS Modchart: <span className="font-mono">{lastReport.jsScriptName}</span>
+                  </div>
+                )}
+                {lastReport.skippedHxScripts.length > 0 && (
+                  <div className="mt-2 flex items-start gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 p-2.5 text-amber-200">
+                    <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+                    <span>
+                      Skipped .hx script(s): <span className="font-mono">{lastReport.skippedHxScripts.join(', ')}</span> — port manually to a JS <code className="text-white">createModScript(game)</code> hook.
+                    </span>
+                  </div>
+                )}
+              </div>
             </div>
           )}
 
@@ -532,6 +781,20 @@ export function ModImporterView({
                   <div>
                     <div className="text-xs text-slate-400">Hold Sustains</div>
                     <div className="font-semibold text-white">{parsed.stats.sustainNotes}</div>
+                  </div>
+                  <div>
+                    <div className="text-xs text-slate-400">Merged Events</div>
+                    <div className="font-semibold text-cyan-300">{parsed.stats.eventCount}</div>
+                  </div>
+                  <div>
+                    <div className="text-xs text-slate-400">Mod Scripts</div>
+                    <div className="font-semibold text-white">
+                      {parsed.scriptName
+                        ? parsed.scriptName
+                        : parsed.skippedHxScripts.length > 0
+                          ? `${parsed.skippedHxScripts.length} .hx skipped`
+                          : 'None'}
+                    </div>
                   </div>
                 </div>
 

@@ -107,12 +107,31 @@ export interface SongAudioBlobs {
   coverBlob?: Blob;
 }
 
+export interface ModImportReport {
+  charts: string[];
+  audioStems: string[];
+  hasCoverArt: boolean;
+  stageName?: string;
+  stageMatched: boolean;
+  matchedCharacters: {
+    slot: 'opponent' | 'player' | 'gf';
+    requested: string;
+    matched?: string;
+  }[];
+  eventCount: number;
+  jsScriptName?: string;
+  skippedHxScripts: string[];
+  warnings: string[];
+}
+
 export interface SongEntry {
   id: string;
   source: 'builtin' | 'mod';
   meta: CodenameMeta;
   /** Map of lowercase difficulty name -> parsed CodenameChart */
   charts: Record<string, CodenameChart>;
+  /** Optional merged standalone events.json events for this song */
+  events?: CodenameEvent[];
   stageBackgroundUrl: string;
   coverArtUrl: string;
   accentColor: string;
@@ -121,6 +140,18 @@ export interface SongEntry {
   synthPreset?: 'neon_alley' | 'midnight_check';
   /** ISO date when imported */
   importedAt?: string;
+  /** Auto-bound XML character & stage asset IDs matched during import */
+  boundStageId?: string;
+  boundOpponentCharId?: string;
+  boundPlayerCharId?: string;
+  boundGfCharId?: string;
+  /** Optional JS modchart source exposing createModScript(game) */
+  scriptSource?: string;
+  scriptName?: string;
+  /** HScript (.hx) files detected during import that were skipped and need manual JS porting */
+  skippedHxScripts?: string[];
+  /** Detailed import report generated when this mod was imported */
+  importReport?: ModImportReport;
   /** Stored audio stem info for mods */
   audioInfo?: {
     hasInst: boolean;

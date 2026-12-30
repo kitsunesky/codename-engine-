@@ -1,5 +1,11 @@
 import JSZip from 'jszip';
-import type { CodenameChart, SongEntry, StoredModRecord } from '../types/codename';
+import type {
+  CodenameChart,
+  CodenameEvent,
+  ModImportReport,
+  SongEntry,
+  StoredModRecord,
+} from '../types/codename';
 import type {
   StoredCharacterAsset,
   StoredStageAsset,
@@ -33,6 +39,12 @@ import {
   serializeStageXml,
   serializeWeekXml,
 } from './codenameXmlSerializer';
+import {
+  matchCharacterAsset,
+  matchStageAsset,
+  mergeSongEvents,
+  parseEventsJson,
+} from './modBinding';
 import { COVER_DEMO_TRACK, STAGE_NEON_ALLEY_BG } from '../data/demoTrack';
 
 export interface ModPackManifest {
@@ -56,6 +68,10 @@ export interface ZipImportSummary {
   charactersImported: number;
   stagesImported: number;
   weeksImported: number;
+  totalEventsMerged: number;
+  jsScriptsLoaded: string[];
+  skippedHxScripts: string[];
+  songReports: { name: string; report: ModImportReport }[];
   warnings: string[];
 }
 
@@ -102,6 +118,12 @@ export function buildZipPreviewPaths(
     paths.push(`${root}/songs/${sSlug}/meta.json`);
     for (const diff of Object.keys(song.charts)) {
       paths.push(`${root}/songs/${sSlug}/charts/${diff}.json`);
+    }
+    if (song.events && song.events.length > 0) {
+      paths.push(`${root}/songs/${sSlug}/events.json`);
+    }
+    if (song.scriptSource) {
+      paths.push(`${root}/songs/${sSlug}/scripts/${song.scriptName || 'modchart.js'}`);
     }
     if (song.audioInfo?.hasInst) {
       paths.push(`${root}/songs/${sSlug}/song/Inst.${guessAudioExt(song.audioInfo.instName)}`);
@@ -218,6 +240,17 @@ export async function exportCodenameZip(
       fileCount += 1;
     }
 
+    if (song.events && song.events.length > 0) {
+      songFolder.file('events.json', JSON.stringify({ events: song.events }, null, 2));
+      fileCount += 1;
+    }
+
+    if (song.scriptSource) {
+      const scriptsFolder = songFolder.folder('scripts');
+      scriptsFolder?.file(song.scriptName || 'modchart.js', song.scriptSource);
+      fileCount += 1;
+    }
+
     if (song.source === 'mod') {
       const modRec = storedMods.find((m) => m.id === song.id) || (await getModAudioFromDB(song.id));
       if (modRec?.audio) {
@@ -311,6 +344,10 @@ export async function importCodenameZip(file: File): Promise<ZipImportSummary> {
     charactersImported: 0,
     stagesImported: 0,
     weeksImported: 0,
+    totalEventsMerged: 0,
+    jsScriptsLoaded: [],
+    skippedHxScripts: [],
+    songReports: [],
     warnings,
   };
 
@@ -320,14 +357,22 @@ export async function importCodenameZip(file: File): Promise<ZipImportSummary> {
     {
       metaText?: string;
       charts: Record<string, string>;
+      eventsTexts: string[];
       instBlob?: Blob;
       instName?: string;
       voicesBlob?: Blob;
       voicesName?: string;
       oppVoicesBlob?: Blob;
       playerVoicesBlob?: Blob;
+      coverBlob?: Blob;
+      scriptSource?: string;
+      scriptName?: string;
+      skippedHxScripts: string[];
     }
   >();
+
+  const globalJsScripts: { name: string; source: string }[] = [];
+  const globalHxScripts: string[] = [];
 
   const charXmlEntries: { slug: string; text: string }[] = [];
   const charImages = new Map<string, Blob>();
@@ -351,15 +396,28 @@ export async function importCodenameZip(file: File): Promise<ZipImportSummary> {
     const songsIdx = parts.findIndex((p) => p.toLowerCase() === 'songs');
     if (songsIdx !== -1 && parts[songsIdx + 1]) {
       const sSlug = parts[songsIdx + 1];
-      if (!songBuckets.has(sSlug)) songBuckets.set(sSlug, { charts: {} });
+      if (!songBuckets.has(sSlug)) {
+        songBuckets.set(sSlug, { charts: {}, eventsTexts: [], skippedHxScripts: [] });
+      }
       const bucket = songBuckets.get(sSlug)!;
       const subPath = parts.slice(songsIdx + 2).join('/').toLowerCase();
 
       if (lowerName === 'meta.json') {
         bucket.metaText = await entry.async('string');
+      } else if (lowerName === 'events.json' || (lowerName.includes('event') && lowerName.endsWith('.json'))) {
+        bucket.eventsTexts.push(await entry.async('string'));
       } else if (subPath.startsWith('charts/') && lowerName.endsWith('.json')) {
         const diff = lowerName.replace(/\.json$/, '');
         bucket.charts[diff] = await entry.async('string');
+      } else if (lowerName.endsWith('.js') || lowerName.endsWith('.mjs')) {
+        const src = await entry.async('string');
+        if (!bucket.scriptSource) {
+          bucket.scriptSource = src;
+          bucket.scriptName = fileName;
+        }
+      } else if (lowerName.endsWith('.hx') || lowerName.endsWith('.hxs') || lowerName.endsWith('.hxc')) {
+        bucket.skippedHxScripts.push(norm);
+        summary.skippedHxScripts.push(norm);
       } else if (/\.(ogg|mp3|wav|m4a)$/.test(lowerName)) {
         const blob = await entry.async('blob');
         if (lowerName.startsWith('inst')) {
@@ -373,7 +431,22 @@ export async function importCodenameZip(file: File): Promise<ZipImportSummary> {
           bucket.voicesBlob = blob;
           bucket.voicesName = fileName;
         }
+      } else if (/\.(png|jpg|jpeg|webp)$/.test(lowerName) && !bucket.coverBlob) {
+        bucket.coverBlob = await entry.async('blob');
       }
+      continue;
+    }
+
+    // Track global HScript (.hx) files so they are never silently ignored
+    if (lowerName.endsWith('.hx') || lowerName.endsWith('.hxs') || lowerName.endsWith('.hxc')) {
+      globalHxScripts.push(norm);
+      summary.skippedHxScripts.push(norm);
+      continue;
+    }
+
+    // Optional global JS modchart scripts
+    if ((lower.includes('/scripts/') || lower.includes('/modcharts/')) && (lowerName.endsWith('.js') || lowerName.endsWith('.mjs'))) {
+      globalJsScripts.push({ name: fileName, source: await entry.async('string') });
       continue;
     }
 
@@ -429,65 +502,8 @@ export async function importCodenameZip(file: File): Promise<ZipImportSummary> {
     }
   }
 
-  // Persist songs
-  for (const [slug, bucket] of songBuckets.entries()) {
-    const chartEntries = Object.entries(bucket.charts);
-    if (chartEntries.length === 0) continue;
-
-    const charts: Record<string, CodenameChart> = {};
-    for (const [diff, rawText] of chartEntries) {
-      try {
-        const parsed = parseCodenameChart(JSON.parse(rawText));
-        charts[diff] = parsed.chart;
-      } catch {
-        warnings.push(`Skipped invalid chart ${slug}/charts/${diff}.json.`);
-      }
-    }
-    if (Object.keys(charts).length === 0) continue;
-
-    let meta;
-    if (bucket.metaText) {
-      try {
-        meta = parseCodenameMeta(JSON.parse(bucket.metaText), slug).meta;
-      } catch {
-        warnings.push(`Invalid meta.json in ${slug}; generated defaults.`);
-        meta = parseCodenameMeta({ name: slug, displayName: slug, bpm: 120 }, slug).meta;
-      }
-    } else {
-      meta = parseCodenameMeta({ name: slug, displayName: slug, bpm: 120 }, slug).meta;
-    }
-    meta.difficulties = Object.keys(charts);
-
-    const modRecord: StoredModRecord = {
-      id: `zip-song-${slug}-${Date.now()}-${summary.songsImported}`,
-      source: 'mod',
-      meta,
-      charts,
-      stageBackgroundUrl: STAGE_NEON_ALLEY_BG,
-      coverArtUrl: COVER_DEMO_TRACK,
-      accentColor: meta.color || '#F5A623',
-      description: `Extracted from ${file.name}.`,
-      importedAt: new Date().toISOString(),
-      audioInfo: {
-        hasInst: Boolean(bucket.instBlob),
-        hasVoices: Boolean(bucket.voicesBlob),
-        hasOpponentVoices: Boolean(bucket.oppVoicesBlob),
-        hasPlayerVoices: Boolean(bucket.playerVoicesBlob),
-        instName: bucket.instName,
-        voicesName: bucket.voicesName,
-      },
-      audio: {
-        instBlob: bucket.instBlob,
-        voicesBlob: bucket.voicesBlob,
-        opponentVoicesBlob: bucket.oppVoicesBlob,
-        playerVoicesBlob: bucket.playerVoicesBlob,
-      },
-    };
-    await saveModToDB(modRecord);
-    summary.songsImported += 1;
-  }
-
-  // Persist characters
+  // 1. Persist characters FIRST so imported songs can auto-bind to them
+  const persistedChars: StoredCharacterAsset[] = [];
   for (const ch of charXmlEntries) {
     try {
       const data = parseCharacterXml(ch.text, ch.slug);
@@ -508,13 +524,15 @@ export async function importCodenameZip(file: File): Promise<ZipImportSummary> {
         importedAt: new Date().toISOString(),
       };
       await saveCharacterAsset(rec);
+      persistedChars.push(rec);
       summary.charactersImported += 1;
     } catch {
       warnings.push(`Skipped invalid character XML: ${ch.slug}.xml.`);
     }
   }
 
-  // Persist stages
+  // 2. Persist stages FIRST so imported songs can auto-bind to them
+  const persistedStages: StoredStageAsset[] = [];
   for (const st of stageXmlEntries) {
     try {
       const data = parseStageXml(st.text, st.slug);
@@ -537,13 +555,149 @@ export async function importCodenameZip(file: File): Promise<ZipImportSummary> {
         importedAt: new Date().toISOString(),
       };
       await saveStageAsset(rec);
+      persistedStages.push(rec);
       summary.stagesImported += 1;
     } catch {
       warnings.push(`Skipped invalid stage XML: ${st.slug}.xml.`);
     }
   }
 
-  // Persist weeks
+  // Combine newly imported assets with already-installed assets for auto-matching
+  const existingChars = await loadAllCharacters();
+  const existingStages = await loadAllStages();
+  const charPool = [...persistedChars, ...existingChars];
+  const stagePool = [...persistedStages, ...existingStages];
+
+  // 3. Persist songs with unified bindings (characters, stage, events, cover art, scripts)
+  for (const [slug, bucket] of songBuckets.entries()) {
+    const chartEntries = Object.entries(bucket.charts);
+    if (chartEntries.length === 0) continue;
+
+    // Parse standalone events.json for this song
+    let standaloneEvents: CodenameEvent[] = [];
+    for (const evRaw of bucket.eventsTexts) {
+      try {
+        standaloneEvents = mergeSongEvents(standaloneEvents, parseEventsJson(JSON.parse(evRaw)));
+      } catch {
+        warnings.push(`Skipped invalid events.json inside ${slug}.`);
+      }
+    }
+
+    const charts: Record<string, CodenameChart> = {};
+    let mergedEvents: CodenameEvent[] = [...standaloneEvents];
+    for (const [diff, rawText] of chartEntries) {
+      try {
+        const parsed = parseCodenameChart(JSON.parse(rawText));
+        const chartMerged = mergeSongEvents(parsed.chart.events, standaloneEvents);
+        parsed.chart.events = chartMerged;
+        mergedEvents = mergeSongEvents(mergedEvents, chartMerged);
+        charts[diff] = parsed.chart;
+      } catch {
+        warnings.push(`Skipped invalid chart ${slug}/charts/${diff}.json.`);
+      }
+    }
+    if (Object.keys(charts).length === 0) continue;
+
+    let meta;
+    if (bucket.metaText) {
+      try {
+        meta = parseCodenameMeta(JSON.parse(bucket.metaText), slug).meta;
+      } catch {
+        warnings.push(`Invalid meta.json in ${slug}; generated defaults.`);
+        meta = parseCodenameMeta({ name: slug, displayName: slug, bpm: 120 }, slug).meta;
+      }
+    } else {
+      meta = parseCodenameMeta({ name: slug, displayName: slug, bpm: 120 }, slug).meta;
+    }
+    meta.difficulties = Object.keys(charts);
+
+    const primaryChart = charts.hard || charts.normal || Object.values(charts)[0];
+    const oppReq = primaryChart?.strumLines.find((s) => s.type === 0)?.characters?.[0];
+    const plyReq = primaryChart?.strumLines.find((s) => s.type === 1)?.characters?.[0];
+    const gfReq = primaryChart?.strumLines.find((s) => s.type === 2)?.characters?.[0];
+    const stageReq = meta.stage || primaryChart?.stage;
+    if (!meta.stage && stageReq) meta.stage = stageReq;
+
+    const matchedOpp = matchCharacterAsset(oppReq, charPool);
+    const matchedPly = matchCharacterAsset(plyReq, charPool);
+    const matchedGf = matchCharacterAsset(gfReq, charPool);
+    const matchedStage =
+      matchStageAsset(stageReq, stagePool) ||
+      (persistedStages.length === 1 ? persistedStages[0] : undefined);
+
+    const scriptSource = bucket.scriptSource || globalJsScripts[0]?.source;
+    const scriptName = bucket.scriptName || (bucket.scriptSource ? undefined : globalJsScripts[0]?.name);
+    if (scriptName && !summary.jsScriptsLoaded.includes(scriptName)) {
+      summary.jsScriptsLoaded.push(scriptName);
+    }
+
+    const audioStems: string[] = [];
+    if (bucket.instName) audioStems.push(bucket.instName);
+    if (bucket.voicesName) audioStems.push(bucket.voicesName);
+    if (bucket.oppVoicesBlob) audioStems.push('Voices-Opponent');
+    if (bucket.playerVoicesBlob) audioStems.push('Voices-Player');
+
+    const matchedCharacters: ModImportReport['matchedCharacters'] = [];
+    if (oppReq) matchedCharacters.push({ slot: 'opponent', requested: oppReq, matched: matchedOpp?.name });
+    if (plyReq) matchedCharacters.push({ slot: 'player', requested: plyReq, matched: matchedPly?.name });
+    if (gfReq) matchedCharacters.push({ slot: 'gf', requested: gfReq, matched: matchedGf?.name });
+
+    const skippedForSong = [...bucket.skippedHxScripts, ...globalHxScripts];
+    const report: ModImportReport = {
+      charts: Object.keys(charts),
+      audioStems,
+      hasCoverArt: Boolean(bucket.coverBlob),
+      stageName: matchedStage?.name || stageReq,
+      stageMatched: Boolean(matchedStage),
+      matchedCharacters,
+      eventCount: mergedEvents.length,
+      jsScriptName: scriptName,
+      skippedHxScripts: skippedForSong,
+      warnings: [],
+    };
+
+    const modRecord: StoredModRecord = {
+      id: `zip-song-${slug}-${Date.now()}-${summary.songsImported}`,
+      source: 'mod',
+      meta,
+      charts,
+      events: mergedEvents,
+      stageBackgroundUrl: STAGE_NEON_ALLEY_BG,
+      coverArtUrl: COVER_DEMO_TRACK,
+      accentColor: meta.color || '#F5A623',
+      description: `Extracted from ${file.name}.`,
+      importedAt: new Date().toISOString(),
+      boundStageId: matchedStage?.id,
+      boundOpponentCharId: matchedOpp?.id,
+      boundPlayerCharId: matchedPly?.id,
+      boundGfCharId: matchedGf?.id,
+      scriptSource,
+      scriptName,
+      skippedHxScripts: skippedForSong,
+      importReport: report,
+      audioInfo: {
+        hasInst: Boolean(bucket.instBlob),
+        hasVoices: Boolean(bucket.voicesBlob),
+        hasOpponentVoices: Boolean(bucket.oppVoicesBlob),
+        hasPlayerVoices: Boolean(bucket.playerVoicesBlob),
+        instName: bucket.instName,
+        voicesName: bucket.voicesName,
+      },
+      audio: {
+        instBlob: bucket.instBlob,
+        voicesBlob: bucket.voicesBlob,
+        opponentVoicesBlob: bucket.oppVoicesBlob,
+        playerVoicesBlob: bucket.playerVoicesBlob,
+        coverBlob: bucket.coverBlob,
+      },
+    };
+    await saveModToDB(modRecord);
+    summary.songsImported += 1;
+    summary.totalEventsMerged += mergedEvents.length;
+    summary.songReports.push({ name: meta.displayName || meta.name, report });
+  }
+
+  // 4. Persist weeks
   for (const wk of weekXmlEntries) {
     try {
       const data = parseWeekXml(wk.text, wk.slug);
@@ -560,6 +714,12 @@ export async function importCodenameZip(file: File): Promise<ZipImportSummary> {
     } catch {
       warnings.push(`Skipped invalid week XML: ${wk.slug}.xml.`);
     }
+  }
+
+  if (summary.skippedHxScripts.length > 0) {
+    warnings.push(
+      `Skipped ${summary.skippedHxScripts.length} HScript (.hx) file(s) requiring manual JS porting into createModScript(game).`,
+    );
   }
 
   if (
