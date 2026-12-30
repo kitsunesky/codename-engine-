@@ -6,24 +6,25 @@ import type {
 } from '../types/codenameXml';
 import { parseCharacterXml, parseSparrowXml } from '../engine/codenameXmlParser';
 import { serializeCharacterXml } from '../engine/codenameXmlSerializer';
+import { assetUrl } from '../utils/assetUrl';
 
 export const DEFAULT_TEST_OPPONENT_ID = 'test-dad';
 export const DEFAULT_TEST_PLAYER_ID = 'test-bf';
 export const DEFAULT_TEST_GF_ID = 'test-gf';
 
 const ASSET_PATHS = {
-  bfCharXml: '/assets/aistudio/bf_cefe3f6a.xml',
-  bfXml: '/assets/aistudio/bf_65da1e13.xml',
-  bfPng: '/assets/aistudio/bf_ccea01d5.png',
-  bfDeadXml: '/assets/aistudio/bf-dead_c2f1697d.xml',
-  bfDeadPng: '/assets/aistudio/bf-dead_7cc39e3b.png',
-  dadCharXml: '/assets/aistudio/dad_ad0c8e58.xml',
-  dadXml: '/assets/aistudio/dad_f0d69a3e.xml',
-  dadPng: '/assets/aistudio/dad_11b0041c.png',
-  gfCharXml: '/assets/aistudio/gf_7d6c16be.xml',
-  gfAnimationJson: '/assets/aistudio/Animation_c6d7515e.json',
-  gfSpritemapJson: '/assets/aistudio/spritemap1_82009981.json',
-  gfSpritemapPng: '/assets/aistudio/spritemap1_80858572.png',
+  bfCharXml: assetUrl('assets/aistudio/bf_cefe3f6a.xml'),
+  bfXml: assetUrl('assets/aistudio/bf_65da1e13.xml'),
+  bfPng: assetUrl('assets/aistudio/bf_ccea01d5.png'),
+  bfDeadXml: assetUrl('assets/aistudio/bf-dead_c2f1697d.xml'),
+  bfDeadPng: assetUrl('assets/aistudio/bf-dead_7cc39e3b.png'),
+  dadCharXml: assetUrl('assets/aistudio/dad_ad0c8e58.xml'),
+  dadXml: assetUrl('assets/aistudio/dad_f0d69a3e.xml'),
+  dadPng: assetUrl('assets/aistudio/dad_11b0041c.png'),
+  gfCharXml: assetUrl('assets/aistudio/gf_7d6c16be.xml'),
+  gfAnimationJson: assetUrl('assets/aistudio/Animation_c6d7515e.json'),
+  gfSpritemapJson: assetUrl('assets/aistudio/spritemap1_82009981.json'),
+  gfSpritemapPng: assetUrl('assets/aistudio/spritemap1_80858572.png'),
 };
 
 const BOYFRIEND_DEAD_DATA: CharacterXmlData = {

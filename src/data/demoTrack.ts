@@ -1,9 +1,10 @@
 import type { CodenameChart, CodenameNote, SongEntry } from '../types/codename';
+import { assetUrl } from '../utils/assetUrl';
 
-export const MENU_ROOFTOP_BG = '/src/assets/images/menu_rooftop_bg_1798541329126.jpg';
-export const STAGE_NEON_ALLEY_BG = '/src/assets/images/stage_neon_alley_1798541329437.jpg';
-export const STAGE_MIDNIGHT_STUDIO_BG = '/src/assets/images/stage_midnight_studio_1798541329737.jpg';
-export const COVER_DEMO_TRACK = '/src/assets/images/cover_demo_track_1798541331084.jpg';
+export const MENU_ROOFTOP_BG = assetUrl('src/assets/images/menu_rooftop_bg_1798541329126.jpg');
+export const STAGE_NEON_ALLEY_BG = assetUrl('src/assets/images/stage_neon_alley_1798541329437.jpg');
+export const STAGE_MIDNIGHT_STUDIO_BG = assetUrl('src/assets/images/stage_midnight_studio_1798541329737.jpg');
+export const COVER_DEMO_TRACK = assetUrl('src/assets/images/cover_demo_track_1798541331084.jpg');
 
 /** Compact helper to author musical patterns in step coordinates (1 step = 1/4 beat) */
 type PatternTuple = [step: number, lane: number, sustainSteps?: number];
