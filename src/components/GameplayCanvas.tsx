@@ -1,0 +1,1867 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Pause, Play, RotateCcw, Settings, LogOut, ArrowRight, Volume2 } from 'lucide-react';
+import {
+  LANE_COLORS,
+  formatKeyCode,
+  type EngineOptions,
+  type GameplayStats,
+  type JudgementType,
+  type LaneDirection,
+  type PlaySessionConfig,
+  type RuntimeNote,
+} from '../types/codename';
+import { sharedAudioEngine } from '../engine/audioEngine';
+import {
+  JUDGEMENT_CONFIG,
+  JUDGEMENT_WINDOWS,
+  applyGhostMiss,
+  applyHoldScore,
+  applyJudgement,
+  createInitialStats,
+  evaluateTiming,
+  formatScore,
+  formatTimeMs,
+} from '../engine/rhythmCore';
+import { saveScoreIfBest } from '../engine/storage';
+import {
+  createCharacterAnimator,
+  type CharacterAnimatorLike,
+} from '../engine/animateAtlasAnimator';
+import {
+  COUNTDOWN_IMAGES,
+  HEALTH_BAR_IMG_URL,
+  LOADING_FUNKAY_URL,
+  loadDefaultNoteskin,
+  loadNoteSplashes,
+  loadRatingSprites,
+  type LoadedNoteskin,
+  type LoadedRatingSprites,
+} from '../data/gameAssets';
+import type {
+  RuntimeCharacterAsset,
+  RuntimeStageAsset,
+  SparrowFrame,
+} from '../types/codenameXml';
+
+interface GameplayCanvasProps {
+  session: PlaySessionConfig;
+  options: EngineOptions;
+  opponentChar?: RuntimeCharacterAsset | null;
+  playerChar?: RuntimeCharacterAsset | null;
+  gfChar?: RuntimeCharacterAsset | null;
+  customStage?: RuntimeStageAsset | null;
+  onExit: (target: PlaySessionConfig['returnTo']) => void;
+  onOpenOptions: () => void;
+  onNextWeekSong?: () => void;
+  onScoreSaved: () => void;
+}
+
+type PlayPhase = 'LOADING' | 'COUNTDOWN' | 'PLAYING' | 'PAUSED' | 'GAME_OVER' | 'RESULTS';
+
+interface ActiveNoteSplash {
+  x: number;
+  y: number;
+  prefix: string;
+  spawnAt: number;
+}
+
+interface JudgementPopup {
+  kind: JudgementType;
+  combo: number;
+  spawnAt: number;
+  seedX: number;
+  seedVy: number;
+  comboVy: number;
+}
+
+const LANE_SPLASH_COLORS: Record<LaneDirection, 'purple' | 'blue' | 'green' | 'red'> = {
+  0: 'purple',
+  1: 'blue',
+  2: 'green',
+  3: 'red',
+};
+
+interface CharacterAnimState {
+  pose: 'idle' | 'miss' | LaneDirection;
+  poseUntil: number;
+}
+
+const NOTE_RECEPTOR_NAMES: Record<LaneDirection, string> = {
+  0: 'arrowLEFT0000',
+  1: 'arrowDOWN0000',
+  2: 'arrowUP0000',
+  3: 'arrowRIGHT0000',
+};
+const NOTE_PRESS_PREFIX: Record<LaneDirection, string> = {
+  0: 'left press',
+  1: 'down press',
+  2: 'up press',
+  3: 'right press',
+};
+const NOTE_CONFIRM_PREFIX: Record<LaneDirection, string> = {
+  0: 'left confirm',
+  1: 'down confirm',
+  2: 'up confirm',
+  3: 'right confirm',
+};
+const NOTE_HEAD_NAMES: Record<LaneDirection, string> = {
+  0: 'purple0000',
+  1: 'blue0000',
+  2: 'green0000',
+  3: 'red0000',
+};
+const NOTE_HOLD_PIECE_NAMES: Record<LaneDirection, string> = {
+  0: 'purple hold piece0000',
+  1: 'blue hold piece0000',
+  2: 'green hold piece0000',
+  3: 'red hold piece0000',
+};
+// Preserves the classic FNF typo "pruple end hold0000" inside default.xml
+const NOTE_HOLD_END_NAMES: Record<LaneDirection, string> = {
+  0: 'pruple end hold0000',
+  1: 'blue hold end0000',
+  2: 'green hold end0000',
+  3: 'red hold end0000',
+};
+
+function findNoteFrame(skin: LoadedNoteskin, exactName: string): SparrowFrame | null {
+  const exact = skin.atlas.frames.find((f) => f.name === exactName);
+  if (exact) return exact;
+  const lower = exactName.toLowerCase();
+  return skin.atlas.frames.find((f) => f.name.toLowerCase().startsWith(lower)) || null;
+}
+
+function drawSparrowFrameCentered(
+  ctx: CanvasRenderingContext2D,
+  image: HTMLImageElement,
+  frame: SparrowFrame,
+  cx: number,
+  cy: number,
+  scale: number,
+  alpha = 1,
+): void {
+  const fw = frame.frameWidth || frame.width;
+  const fh = frame.frameHeight || frame.height;
+  const dx = cx + (-fw / 2 - frame.frameX) * scale;
+  const dy = cy + (-fh / 2 - frame.frameY) * scale;
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.drawImage(
+    image,
+    frame.x,
+    frame.y,
+    frame.width,
+    frame.height,
+    dx,
+    dy,
+    frame.width * scale,
+    frame.height * scale,
+  );
+  ctx.restore();
+}
+
+const ARROW_ROTATIONS: Record<LaneDirection, number> = {
+  0: Math.PI, // Left
+  1: Math.PI / 2, // Down
+  2: -Math.PI / 2, // Up
+  3: 0, // Right
+};
+
+function traceArrowPath(ctx: CanvasRenderingContext2D, r: number): void {
+  // Iconic bold chunked rhythm arrow pointing RIGHT (rotated per lane)
+  ctx.beginPath();
+  ctx.moveTo(r * 0.96, 0);
+  ctx.lineTo(r * 0.08, -r * 0.88);
+  ctx.lineTo(-r * 0.22, -r * 0.56);
+  ctx.lineTo(r * 0.14, -r * 0.25);
+  ctx.lineTo(-r * 0.86, -r * 0.25);
+  ctx.lineTo(-r * 0.86, r * 0.25);
+  ctx.lineTo(r * 0.14, r * 0.25);
+  ctx.lineTo(-r * 0.22, r * 0.56);
+  ctx.lineTo(r * 0.08, r * 0.88);
+  ctx.closePath();
+}
+
+function drawArrowReceptor(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  size: number,
+  lane: LaneDirection,
+  pressed: boolean,
+  hitFlash: number,
+): void {
+  const color = LANE_COLORS[lane];
+  const scale = pressed ? 0.91 : hitFlash > 0 ? 1.09 : 1;
+  const r = (size / 2) * scale;
+
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(ARROW_ROTATIONS[lane]);
+
+  traceArrowPath(ctx, r);
+
+  if (hitFlash > 0) {
+    ctx.fillStyle = color.glow;
+    ctx.globalAlpha = Math.min(1, 0.35 + hitFlash * 0.65);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = '#FFFFFF';
+    ctx.lineWidth = 3.2;
+    ctx.stroke();
+  } else if (pressed) {
+    ctx.fillStyle = color.dark;
+    ctx.fill();
+    ctx.strokeStyle = color.main;
+    ctx.lineWidth = 3;
+    ctx.stroke();
+  } else {
+    ctx.fillStyle = 'rgba(18, 22, 32, 0.68)';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(205, 214, 232, 0.58)';
+    ctx.lineWidth = 2.6;
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+function drawArrowNote(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  size: number,
+  lane: LaneDirection,
+  alpha = 1,
+): void {
+  const color = LANE_COLORS[lane];
+  const r = size / 2;
+
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.translate(x, y);
+  ctx.rotate(ARROW_ROTATIONS[lane]);
+
+  // Subtle dark outer shadow for crisp contrast over stage artwork
+  ctx.shadowColor = 'rgba(0,0,0,0.55)';
+  ctx.shadowBlur = 8;
+  ctx.shadowOffsetY = 2;
+
+  traceArrowPath(ctx, r * 0.98);
+  ctx.fillStyle = color.main;
+  ctx.fill();
+
+  ctx.shadowBlur = 0;
+  ctx.shadowOffsetY = 0;
+  ctx.strokeStyle = '#0B0D12';
+  ctx.lineWidth = 3.2;
+  ctx.stroke();
+
+  // Inner bright highlight core
+  traceArrowPath(ctx, r * 0.6);
+  ctx.fillStyle = color.glow;
+  ctx.globalAlpha = alpha * 0.82;
+  ctx.fill();
+
+  ctx.restore();
+}
+
+/** Stylized cel-shaded performer drawn directly on stage with beat bob & sing poses */
+function drawPerformer(
+  ctx: CanvasRenderingContext2D,
+  baseX: number,
+  baseY: number,
+  scale: number,
+  isPlayer: boolean,
+  beatPhase: number,
+  anim: CharacterAnimState,
+  nowMs: number,
+  accentColor: string,
+): void {
+  const isSinging = anim.pose !== 'idle' && nowMs < anim.poseUntil;
+  const pose = isSinging ? anim.pose : 'idle';
+  const beatBounce = Math.abs(Math.sin(beatPhase * Math.PI)) * 9 * scale;
+
+  let offsetX = 0;
+  let offsetY = 0;
+  let tilt = 0;
+
+  if (pose === 0) {
+    offsetX = -14 * scale;
+    tilt = -0.07;
+  } else if (pose === 3) {
+    offsetX = 14 * scale;
+    tilt = 0.07;
+  } else if (pose === 1) {
+    offsetY = 12 * scale;
+    tilt = isPlayer ? 0.03 : -0.03;
+  } else if (pose === 2) {
+    offsetY = -16 * scale;
+  } else if (pose === 'miss') {
+    offsetX = Math.sin(nowMs * 0.05) * 6 * scale;
+    tilt = -0.09;
+  }
+
+  ctx.save();
+  ctx.translate(baseX + offsetX, baseY);
+
+  // Ground shadow
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.45)';
+  ctx.beginPath();
+  ctx.ellipse(0, 0, 44 * scale, 11 * scale, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Character body pivots around feet
+  ctx.translate(0, offsetY);
+  ctx.rotate(tilt);
+
+  const torsoBounce = isSinging ? 2 * scale : beatBounce * 0.65;
+  const primaryFill = isPlayer ? '#00C8E6' : accentColor;
+  const coatFill = isPlayer ? '#F3F4F6' : '#252B3B';
+  const ink = '#0B0D12';
+  const lineW = Math.max(2, 3.2 * scale);
+
+  // Legs
+  ctx.strokeStyle = ink;
+  ctx.lineWidth = lineW;
+  ctx.fillStyle = isPlayer ? '#1E3A8A' : '#181B24';
+  ctx.beginPath();
+  ctx.roundRect(-24 * scale, -56 * scale + torsoBounce * 0.2, 20 * scale, 50 * scale - torsoBounce * 0.2, 7 * scale);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.roundRect(4 * scale, -56 * scale + torsoBounce * 0.2, 20 * scale, 50 * scale - torsoBounce * 0.2, 7 * scale);
+  ctx.fill();
+  ctx.stroke();
+
+  // Sneakers
+  ctx.fillStyle = isPlayer ? '#F9393F' : '#F5A623';
+  ctx.beginPath();
+  ctx.roundRect(-30 * scale, -12 * scale, 28 * scale, 13 * scale, 6 * scale);
+  ctx.fill();
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.roundRect(2 * scale, -12 * scale, 28 * scale, 13 * scale, 6 * scale);
+  ctx.fill();
+  ctx.stroke();
+
+  // Torso jacket
+  const torsoY = -126 * scale + torsoBounce;
+  ctx.fillStyle = coatFill;
+  ctx.beginPath();
+  ctx.roundRect(-34 * scale, torsoY, 68 * scale, 76 * scale, 18 * scale);
+  ctx.fill();
+  ctx.stroke();
+
+  // Shirt emblem / stripe
+  ctx.fillStyle = primaryFill;
+  ctx.beginPath();
+  ctx.roundRect(-14 * scale, torsoY + 18 * scale, 28 * scale, 34 * scale, 8 * scale);
+  ctx.fill();
+  ctx.stroke();
+
+  // Microphone arm
+  const armDir = isPlayer ? -1 : 1;
+  ctx.save();
+  ctx.translate(armDir * 30 * scale, torsoY + 28 * scale);
+  const micAngle =
+    pose === 2 ? armDir * -0.55 : pose === 1 ? armDir * 0.35 : pose === 0 || pose === 3 ? armDir * -0.15 : armDir * 0.1;
+  ctx.rotate(micAngle);
+  ctx.fillStyle = isPlayer ? '#E5E7EB' : '#31394D';
+  ctx.beginPath();
+  ctx.roundRect(armDir > 0 ? -4 * scale : -32 * scale, -8 * scale, 36 * scale, 16 * scale, 8 * scale);
+  ctx.fill();
+  ctx.stroke();
+  // Mic handle & grille
+  const handX = armDir * 34 * scale;
+  ctx.fillStyle = '#1E2430';
+  ctx.beginPath();
+  ctx.roundRect(handX - 5 * scale, -22 * scale, 10 * scale, 24 * scale, 4 * scale);
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = pose === 'miss' ? '#F9393F' : '#CBD5E1';
+  ctx.beginPath();
+  ctx.arc(handX, -27 * scale, 11 * scale, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+  ctx.restore();
+
+  // Head
+  const headY = -162 * scale + torsoBounce * 1.25;
+  ctx.fillStyle = pose === 'miss' ? '#C4B5FD' : '#F3D2B3';
+  ctx.beginPath();
+  ctx.arc(0, headY, 34 * scale, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+
+  // Hair / Cap / Visor
+  if (isPlayer) {
+    // Bold arcade spiky hair + backward cap
+    ctx.fillStyle = '#00A8CC';
+    ctx.beginPath();
+    ctx.arc(-4 * scale, headY - 8 * scale, 34 * scale, Math.PI, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    // Cap dome & brim
+    ctx.fillStyle = '#F9393F';
+    ctx.beginPath();
+    ctx.arc(0, headY - 12 * scale, 31 * scale, Math.PI * 1.05, Math.PI * 1.95);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.roundRect(14 * scale, headY - 16 * scale, 26 * scale, 10 * scale, 5 * scale);
+    ctx.fill();
+    ctx.stroke();
+  } else {
+    // Rival sleek jacket hood / shades
+    ctx.fillStyle = '#1F2433';
+    ctx.beginPath();
+    ctx.arc(0, headY - 6 * scale, 36 * scale, Math.PI * 0.92, Math.PI * 2.08);
+    ctx.fill();
+    ctx.stroke();
+    // Stylish amber visor
+    ctx.fillStyle = accentColor;
+    ctx.beginPath();
+    ctx.roundRect(-24 * scale, headY - 8 * scale, 48 * scale, 15 * scale, 7 * scale);
+    ctx.fill();
+    ctx.stroke();
+  }
+
+  // Eyes / Mouth expression
+  if (isPlayer) {
+    ctx.fillStyle = ink;
+    ctx.beginPath();
+    ctx.ellipse(-10 * scale, headY + 2 * scale, 4 * scale, pose === 'miss' ? 2 * scale : 6 * scale, 0, 0, Math.PI * 2);
+    ctx.ellipse(10 * scale, headY + 2 * scale, 4 * scale, pose === 'miss' ? 2 * scale : 6 * scale, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Mouth reacts to singing pose
+  ctx.fillStyle = pose === 'miss' ? '#1E2430' : isSinging ? '#7F1D1D' : ink;
+  if (isSinging && pose !== 'miss') {
+    ctx.beginPath();
+    ctx.ellipse(0, headY + 18 * scale, 9 * scale, pose === 2 ? 9 * scale : 6 * scale, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  } else if (pose === 'miss') {
+    ctx.beginPath();
+    ctx.moveTo(-10 * scale, headY + 20 * scale);
+    ctx.lineTo(10 * scale, headY + 16 * scale);
+    ctx.stroke();
+  } else {
+    ctx.beginPath();
+    ctx.arc(0, headY + 15 * scale, 8 * scale, 0.1 * Math.PI, 0.9 * Math.PI);
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+function drawBoombox(
+  ctx: CanvasRenderingContext2D,
+  centerX: number,
+  baseY: number,
+  scale: number,
+  beatPhase: number,
+): void {
+  const thump = Math.pow(Math.max(0, 1 - (beatPhase % 1) * 2.4), 2);
+  const w = (220 + thump * 12) * scale;
+  const h = (118 + thump * 8) * scale;
+  const x = centerX - w / 2;
+  const y = baseY - h;
+
+  ctx.save();
+  ctx.strokeStyle = '#0B0D12';
+  ctx.lineWidth = Math.max(2, 3.2 * scale);
+
+  // Speaker cabinet body
+  ctx.fillStyle = '#1E2330';
+  ctx.beginPath();
+  ctx.roundRect(x, y, w, h, 14 * scale);
+  ctx.fill();
+  ctx.stroke();
+
+  // Inner metallic trim
+  ctx.fillStyle = '#2B3242';
+  ctx.beginPath();
+  ctx.roundRect(x + 12 * scale, y + 12 * scale, w - 24 * scale, h - 24 * scale, 8 * scale);
+  ctx.fill();
+
+  // Left & Right woofers pulsing on beat
+  const drawWoofer = (wx: number, wy: number) => {
+    const outerR = (38 + thump * 4.5) * scale;
+    ctx.fillStyle = '#10131A';
+    ctx.beginPath();
+    ctx.arc(wx, wy, outerR, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#333C50';
+    ctx.beginPath();
+    ctx.arc(wx, wy, outerR * 0.65, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#F5A623';
+    ctx.beginPath();
+    ctx.arc(wx, wy, outerR * 0.25, 0, Math.PI * 2);
+    ctx.fill();
+  };
+
+  drawWoofer(centerX - w * 0.28, y + h * 0.52);
+  drawWoofer(centerX + w * 0.28, y + h * 0.52);
+
+  // Center deck tape bar
+  ctx.fillStyle = '#0E1015';
+  ctx.beginPath();
+  ctx.roundRect(centerX - 24 * scale, y + h * 0.34, 48 * scale, 30 * scale, 5 * scale);
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = '#00C8E6';
+  ctx.beginPath();
+  ctx.roundRect(centerX - 16 * scale, y + h * 0.44, 32 * scale, 8 * scale, 2 * scale);
+  ctx.fill();
+
+  ctx.restore();
+}
+
+export function GameplayCanvas({
+  session,
+  options,
+  opponentChar,
+  playerChar,
+  gfChar,
+  customStage,
+  onExit,
+  onOpenOptions,
+  onNextWeekSong,
+  onScoreSaved,
+}: GameplayCanvasProps) {
+  const { song, difficulty, chart } = session;
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const bgImgRef = useRef<HTMLImageElement | null>(null);
+  const rafRef = useRef<number | null>(null);
+  const oppSparrowRef = useRef<CharacterAnimatorLike | null>(null);
+  const playerSparrowRef = useRef<CharacterAnimatorLike | null>(null);
+  const gfAnimRef = useRef<CharacterAnimatorLike | null>(null);
+  const noteskinRef = useRef<LoadedNoteskin | null>(null);
+  const noteSplashesRef = useRef<LoadedNoteskin | null>(null);
+  const countdownImgsRef = useRef<Partial<Record<keyof typeof COUNTDOWN_IMAGES, HTMLImageElement>>>({});
+  const ratingSpritesRef = useRef<LoadedRatingSprites | null>(null);
+  const lastBeatIndexRef = useRef<number>(-1);
+
+  const [phase, setPhase] = useState<PlayPhase>('LOADING');
+  const [countdownStep, setCountdownStep] = useState<number>(-1);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [hudStats, setHudStats] = useState<GameplayStats>(createInitialStats());
+  const [hudTimeMs, setHudTimeMs] = useState(0);
+  const [hudDurationMs, setHudDurationMs] = useState(30000);
+  const [fps, setFps] = useState(60);
+  const [isNewBest, setIsNewBest] = useState(false);
+
+  // Mutable high-frequency refs for 60fps loop
+  const phaseRef = useRef<PlayPhase>('LOADING');
+  const optionsRef = useRef<EngineOptions>(options);
+  const notesRef = useRef<RuntimeNote[]>([]);
+  const statsRef = useRef<GameplayStats>(createInitialStats());
+  const pressedRef = useRef<boolean[]>([false, false, false, false]);
+  const playerHitFlashRef = useRef<number[]>([0, 0, 0, 0]);
+  const oppHitFlashRef = useRef<number[]>([0, 0, 0, 0]);
+  const activeSplashesRef = useRef<ActiveNoteSplash[]>([]);
+  const popupsRef = useRef<JudgementPopup[]>([]);
+  const playerAnimRef = useRef<CharacterAnimState>({ pose: 'idle', poseUntil: 0 });
+  const oppAnimRef = useRef<CharacterAnimState>({ pose: 'idle', poseUntil: 0 });
+  const countdownStartRef = useRef<number>(0);
+  const lastCountdownStepRef = useRef<number>(-1);
+  const countdownStepStartRef = useRef<number>(0);
+  const songDurationRef = useRef<number>(30000);
+  const lastFrameRef = useRef<number>(0);
+  const fpsFramesRef = useRef<number>(0);
+  const fpsLastUpdateRef = useRef<number>(0);
+  const lastHudSyncRef = useRef<number>(0);
+
+  optionsRef.current = options;
+  phaseRef.current = phase;
+
+  useEffect(() => {
+    sharedAudioEngine.applyOptions(options);
+  }, [options]);
+
+  // Load stage artwork
+  useEffect(() => {
+    const img = new Image();
+    img.src = song.stageBackgroundUrl;
+    img.onload = () => {
+      bgImgRef.current = img;
+    };
+  }, [song.stageBackgroundUrl]);
+
+  // Initialize Sparrow / Animate Texture Atlas character animators
+  useEffect(() => {
+    oppSparrowRef.current = createCharacterAnimator(opponentChar);
+  }, [opponentChar]);
+
+  useEffect(() => {
+    playerSparrowRef.current = createCharacterAnimator(playerChar);
+  }, [playerChar]);
+
+  useEffect(() => {
+    gfAnimRef.current = createCharacterAnimator(gfChar);
+  }, [gfChar]);
+
+  // Preload default Sparrow noteskin, note splashes, countdown graphics & rating/combo/number sprites
+  useEffect(() => {
+    let active = true;
+    loadDefaultNoteskin().then((skin) => {
+      if (active) noteskinRef.current = skin;
+    });
+    loadNoteSplashes().then((splashes) => {
+      if (active) noteSplashesRef.current = splashes;
+    });
+    loadRatingSprites().then((sprites) => {
+      if (active) ratingSpritesRef.current = sprites;
+    });
+    (Object.keys(COUNTDOWN_IMAGES) as (keyof typeof COUNTDOWN_IMAGES)[]).forEach((key) => {
+      const img = new Image();
+      img.onload = () => {
+        if (active) countdownImgsRef.current[key] = img;
+      };
+      img.src = COUNTDOWN_IMAGES[key];
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const buildRuntimeNotes = useCallback((): RuntimeNote[] => {
+    const runtime: RuntimeNote[] = [];
+    let uid = 1;
+    const playAsOpponent = optionsRef.current.opponentMode && song.meta.opponentModeAllowed !== false;
+
+    chart.strumLines.forEach((sl, strumIndex) => {
+      const isPlayerLane = playAsOpponent ? sl.type === 0 : sl.type === 1;
+      for (const n of sl.notes) {
+        runtime.push({
+          uid: uid++,
+          time: n.time,
+          lane: ((n.id % 4) as LaneDirection),
+          sLen: n.sLen || 0,
+          isPlayer: isPlayerLane,
+          strumIndex,
+          hit: false,
+          missed: false,
+          holding: false,
+          holdFinished: false,
+          holdProgress: 0,
+          type: n.type || 0,
+        });
+      }
+    });
+
+    runtime.sort((a, b) => a.time - b.time);
+    return runtime;
+  }, [chart, song.meta.opponentModeAllowed]);
+
+  const startSongFlow = useCallback(async () => {
+    setLoadError(null);
+    setPhase('LOADING');
+    phaseRef.current = 'LOADING';
+    setIsNewBest(false);
+
+    notesRef.current = buildRuntimeNotes();
+    statsRef.current = createInitialStats();
+    setHudStats(createInitialStats());
+    activeSplashesRef.current = [];
+    popupsRef.current = [];
+    pressedRef.current = [false, false, false, false];
+    playerHitFlashRef.current = [0, 0, 0, 0];
+    oppHitFlashRef.current = [0, 0, 0, 0];
+    playerAnimRef.current = { pose: 'idle', poseUntil: 0 };
+    oppAnimRef.current = { pose: 'idle', poseUntil: 0 };
+    lastCountdownStepRef.current = -1;
+    setCountdownStep(-1);
+
+    try {
+      const loadStart = performance.now();
+      const [loaded] = await Promise.all([
+        sharedAudioEngine.loadSong(song, chart),
+        loadDefaultNoteskin().then((skin) => {
+          noteskinRef.current = skin;
+        }),
+        loadNoteSplashes().then((splashes) => {
+          noteSplashesRef.current = splashes;
+        }),
+        loadRatingSprites().then((sprites) => {
+          ratingSpritesRef.current = sprites;
+        }),
+      ]);
+      // Brief minimum display so players see the funkay.png loading screen cleanly
+      const elapsed = performance.now() - loadStart;
+      if (elapsed < 550) {
+        await new Promise((r) => window.setTimeout(r, 550 - elapsed));
+      }
+      songDurationRef.current = loaded.durationMs;
+      setHudDurationMs(loaded.durationMs);
+      countdownStartRef.current = performance.now();
+      countdownStepStartRef.current = countdownStartRef.current;
+      setCountdownStep(0);
+      setPhase('COUNTDOWN');
+      phaseRef.current = 'COUNTDOWN';
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Unable to decode audio stems for this track.');
+    }
+  }, [buildRuntimeNotes, chart, song]);
+
+  useEffect(() => {
+    startSongFlow();
+    return () => {
+      sharedAudioEngine.stop();
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+    };
+  }, [startSongFlow]);
+
+  const spawnHitSplash = useCallback((x: number, y: number, lane: LaneDirection, type: JudgementType) => {
+    if (type !== 'sick') return;
+    const variant = Math.random() < 0.5 ? 1 : 2;
+    const prefix = `note impact ${variant} ${LANE_SPLASH_COLORS[lane]}`;
+    activeSplashesRef.current.push({
+      x,
+      y,
+      prefix,
+      spawnAt: performance.now(),
+    });
+    if (activeSplashesRef.current.length > 16) {
+      activeSplashesRef.current.shift();
+    }
+  }, []);
+
+  const getReceptorCoords = useCallback(
+    (width: number, height: number, isPlayer: boolean, lane: LaneDirection) => {
+      const opts = optionsRef.current;
+      const arrowSize = Math.max(46, Math.min(72, width * 0.052));
+      const spacing = arrowSize * 1.12;
+      const totalLaneWidth = spacing * 4;
+
+      let groupCenterX: number;
+      if (opts.middlescroll) {
+        groupCenterX = width / 2;
+      } else {
+        const oppCenter = width * 0.24;
+        const playerCenter = width * 0.76;
+        groupCenterX = isPlayer ? playerCenter : oppCenter;
+      }
+
+      const startX = groupCenterX - totalLaneWidth / 2 + spacing / 2;
+      const x = startX + lane * spacing;
+      const y = opts.downscroll ? height - Math.max(122, height * 0.19) : Math.max(96, height * 0.155);
+
+      return { x, y, arrowSize, spacing, groupCenterX, totalLaneWidth };
+    },
+    [],
+  );
+
+  const handleLanePress = useCallback(
+    (lane: LaneDirection) => {
+      if (phaseRef.current !== 'PLAYING') return;
+      if (optionsRef.current.botplay) return;
+
+      const songTime = sharedAudioEngine.getSongTimeMs() - optionsRef.current.audioOffsetMs;
+      let bestNote: RuntimeNote | null = null;
+      let bestDelta = Infinity;
+
+      for (const n of notesRef.current) {
+        if (!n.isPlayer || n.hit || n.missed || n.lane !== lane) continue;
+        const absDelta = Math.abs(n.time - songTime);
+        if (absDelta <= JUDGEMENT_WINDOWS.shit && absDelta < bestDelta) {
+          bestDelta = absDelta;
+          bestNote = n;
+        }
+      }
+
+      const canvas = canvasRef.current;
+      const w = canvas ? canvas.clientWidth : window.innerWidth;
+      const h = canvas ? canvas.clientHeight : window.innerHeight;
+      const { x, y } = getReceptorCoords(w, h, true, lane);
+
+      if (bestNote) {
+        const judgement = evaluateTiming(bestDelta) ?? 'shit';
+        bestNote.hit = true;
+        if (bestNote.sLen > 0) bestNote.holding = true;
+
+        statsRef.current = applyJudgement(statsRef.current, judgement);
+        sharedAudioEngine.setVocalMute(false);
+        sharedAudioEngine.playHitsound();
+        playerHitFlashRef.current[lane] = 1.0;
+        playerAnimRef.current = { pose: lane, poseUntil: performance.now() + 420 };
+        const dirAnim = ['singLEFT', 'singDOWN', 'singUP', 'singRIGHT'][lane];
+        playerSparrowRef.current?.playAnim(dirAnim, true);
+
+        if (optionsRef.current.showJudgements) {
+          popupsRef.current.push({
+            kind: judgement,
+            combo: statsRef.current.combo,
+            spawnAt: performance.now(),
+            seedX: (Math.random() - 0.5) * 18,
+            seedVy: -155 - Math.random() * 35,
+            comboVy: -135 - Math.random() * 30,
+          });
+          if (popupsRef.current.length > 8) {
+            popupsRef.current.shift();
+          }
+        }
+
+        if (judgement === 'sick') {
+          spawnHitSplash(x, y, lane, judgement);
+        }
+      } else if (!optionsRef.current.ghostTapping) {
+        statsRef.current = applyGhostMiss(statsRef.current);
+        sharedAudioEngine.setVocalMute(true);
+        playerAnimRef.current = { pose: 'miss', poseUntil: performance.now() + 300 };
+        const missAnim = ['singLEFTmiss', 'singDOWNmiss', 'singUPmiss', 'singRIGHTmiss'][lane];
+        playerSparrowRef.current?.playAnim(missAnim, true);
+      }
+    },
+    [getReceptorCoords, spawnHitSplash],
+  );
+
+  const togglePause = useCallback(() => {
+    if (phaseRef.current === 'PLAYING') {
+      sharedAudioEngine.pause();
+      setPhase('PAUSED');
+      phaseRef.current = 'PAUSED';
+    } else if (phaseRef.current === 'PAUSED') {
+      sharedAudioEngine.resume();
+      setPhase('PLAYING');
+      phaseRef.current = 'PLAYING';
+      lastFrameRef.current = performance.now();
+    }
+  }, []);
+
+  // Keyboard bindings
+  useEffect(() => {
+    const getLaneFromCode = (code: string): LaneDirection | null => {
+      const kb = optionsRef.current.keyBinds;
+      if (code === kb.left || code === 'KeyA') return 0;
+      if (code === kb.down || code === 'KeyS') return 1;
+      if (code === kb.up || code === 'KeyW') return 2;
+      if (code === kb.right || code === 'KeyD') return 3;
+      // Allow Arrow keys as secondary fallback unless remapped
+      if (code === 'ArrowLeft') return 0;
+      if (code === 'ArrowDown') return 1;
+      if (code === 'ArrowUp') return 2;
+      if (code === 'ArrowRight') return 3;
+      return null;
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code === optionsRef.current.keyBinds.pause || e.code === 'KeyP' || e.code === 'Escape') {
+        if (phaseRef.current === 'PLAYING' || phaseRef.current === 'PAUSED') {
+          e.preventDefault();
+          togglePause();
+        }
+        return;
+      }
+
+      if (e.code === optionsRef.current.keyBinds.restart) {
+        if (phaseRef.current === 'PLAYING' || phaseRef.current === 'PAUSED' || phaseRef.current === 'GAME_OVER') {
+          e.preventDefault();
+          startSongFlow();
+        }
+        return;
+      }
+
+      const lane = getLaneFromCode(e.code);
+      if (lane !== null && !e.repeat) {
+        if (phaseRef.current === 'PLAYING') {
+          e.preventDefault();
+          if (!pressedRef.current[lane]) {
+            pressedRef.current[lane] = true;
+            handleLanePress(lane);
+          }
+        }
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      const lane = getLaneFromCode(e.code);
+      if (lane !== null) {
+        pressedRef.current[lane] = false;
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+    };
+  }, [handleLanePress, startSongFlow, togglePause]);
+
+  // Main 60fps Game Loop & Canvas Renderer
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const bpm = song.meta.bpm || 120;
+    const beatMs = (60 / bpm) * 1000;
+    const scrollBasePxPerMs = 0.45; // classic FNF calibrated pixels/ms per 1.0 scrollSpeed
+
+    const tick = (now: number) => {
+      const dtSec = Math.min(0.05, Math.max(0.001, (now - (lastFrameRef.current || now)) / 1000));
+      const dtMs = dtSec * 1000;
+      lastFrameRef.current = now;
+
+      // FPS counter
+      fpsFramesRef.current += 1;
+      if (now - fpsLastUpdateRef.current >= 500) {
+        setFps(Math.round((fpsFramesRef.current * 1000) / (now - fpsLastUpdateRef.current)));
+        fpsFramesRef.current = 0;
+        fpsLastUpdateRef.current = now;
+      }
+
+      // Sync crisp canvas DPI size
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const cw = canvas.clientWidth;
+      const ch = canvas.clientHeight;
+      if (canvas.width !== Math.round(cw * dpr) || canvas.height !== Math.round(ch * dpr)) {
+        canvas.width = Math.round(cw * dpr);
+        canvas.height = Math.round(ch * dpr);
+      }
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      const opts = optionsRef.current;
+      const currentPhase = phaseRef.current;
+
+      // Countdown sequencing (classic FNF: step 0 blank, step 1 READY, step 2 SET, step 3 GO)
+      if (currentPhase === 'COUNTDOWN') {
+        const elapsed = now - countdownStartRef.current;
+        const stepDur = Math.max(420, Math.min(680, beatMs));
+        const step = Math.floor(elapsed / stepDur);
+
+        if (step !== lastCountdownStepRef.current) {
+          lastCountdownStepRef.current = step;
+          countdownStepStartRef.current = now;
+          if (step === 0) {
+            setCountdownStep(0);
+            sharedAudioEngine.playMenuSfx('countdown');
+          } else if (step === 1) {
+            setCountdownStep(1);
+            sharedAudioEngine.playMenuSfx('countdown');
+          } else if (step === 2) {
+            setCountdownStep(2);
+            sharedAudioEngine.playMenuSfx('countdown');
+          } else if (step === 3) {
+            setCountdownStep(3);
+            sharedAudioEngine.playMenuSfx('go');
+          } else if (step >= 4) {
+            setCountdownStep(-1);
+            setPhase('PLAYING');
+            phaseRef.current = 'PLAYING';
+            sharedAudioEngine.startFrom(0);
+          }
+        }
+      }
+
+      const songTime =
+        currentPhase === 'PLAYING' || currentPhase === 'PAUSED'
+          ? sharedAudioEngine.getSongTimeMs() - opts.audioOffsetMs
+          : 0;
+      const beatPhase = currentPhase === 'PLAYING' ? Math.max(0, songTime) / beatMs : now / beatMs;
+      const beatPulse = Math.pow(Math.max(0, 1 - (beatPhase % 1) * 2.2), 2);
+      const scrollSpeed = opts.overrideScrollSpeed ? opts.scrollSpeed : chart.scrollSpeed || 2.6;
+      const pxPerMs = scrollSpeed * scrollBasePxPerMs;
+
+      // Gameplay logic updates
+      if (currentPhase === 'PLAYING') {
+        for (const n of notesRef.current) {
+          // Opponent / Auto notes
+          if (!n.isPlayer) {
+            if (!n.hit && songTime >= n.time) {
+              n.hit = true;
+              oppHitFlashRef.current[n.lane] = 0.9;
+              oppAnimRef.current = { pose: n.lane, poseUntil: now + Math.max(320, n.sLen) };
+              const dirAnim = ['singLEFT', 'singDOWN', 'singUP', 'singRIGHT'][n.lane];
+              oppSparrowRef.current?.playAnim(dirAnim, true);
+            }
+          } else {
+            // Botplay auto-hits player notes
+            if (opts.botplay && !n.hit && songTime >= n.time) {
+              n.hit = true;
+              if (n.sLen > 0) n.holding = true;
+              statsRef.current = applyJudgement(statsRef.current, 'sick');
+              playerHitFlashRef.current[n.lane] = 1.0;
+              playerAnimRef.current = { pose: n.lane, poseUntil: now + 380 };
+              const dirAnim = ['singLEFT', 'singDOWN', 'singUP', 'singRIGHT'][n.lane];
+              playerSparrowRef.current?.playAnim(dirAnim, true);
+              const pos = getReceptorCoords(cw, ch, true, n.lane);
+              spawnHitSplash(pos.x, pos.y, n.lane, 'sick');
+              if (opts.showJudgements) {
+                popupsRef.current.push({
+                  kind: 'sick',
+                  combo: statsRef.current.combo,
+                  spawnAt: now,
+                  seedX: (Math.random() - 0.5) * 16,
+                  seedVy: -155 - Math.random() * 30,
+                  comboVy: -135 - Math.random() * 25,
+                });
+                if (popupsRef.current.length > 8) popupsRef.current.shift();
+              }
+            }
+
+            // Hold-note progress
+            if (n.holding && !n.holdFinished) {
+              const isHeld = opts.botplay || pressedRef.current[n.lane];
+              if (isHeld && songTime <= n.time + n.sLen) {
+                n.holdProgress = Math.max(0, songTime - n.time);
+                statsRef.current = applyHoldScore(statsRef.current, dtMs);
+                playerHitFlashRef.current[n.lane] = Math.max(playerHitFlashRef.current[n.lane], 0.55);
+                playerAnimRef.current = { pose: n.lane, poseUntil: now + 180 };
+              } else if (songTime > n.time + n.sLen) {
+                n.holding = false;
+                n.holdFinished = true;
+                n.holdProgress = n.sLen;
+              } else {
+                n.holding = false;
+                n.holdFinished = true;
+              }
+            }
+
+            // Miss detection
+            if (!n.hit && !n.missed && songTime - n.time > JUDGEMENT_WINDOWS.shit) {
+              n.missed = true;
+              statsRef.current = applyJudgement(statsRef.current, 'miss');
+              sharedAudioEngine.setVocalMute(true);
+              playerAnimRef.current = { pose: 'miss', poseUntil: now + 340 };
+              const missAnim = ['singLEFTmiss', 'singDOWNmiss', 'singUPmiss', 'singRIGHTmiss'][n.lane];
+              playerSparrowRef.current?.playAnim(missAnim, true);
+              if (opts.showJudgements) {
+                popupsRef.current.push({
+                  kind: 'miss',
+                  combo: 0,
+                  spawnAt: now,
+                  seedX: 0,
+                  seedVy: -110,
+                  comboVy: 0,
+                });
+                if (popupsRef.current.length > 8) popupsRef.current.shift();
+              }
+            }
+          }
+        }
+
+        // Check Game Over
+        if (!opts.noFail && !opts.botplay && statsRef.current.health <= 0.001) {
+          sharedAudioEngine.stop();
+          setHudStats({ ...statsRef.current });
+          setPhase('GAME_OVER');
+          phaseRef.current = 'GAME_OVER';
+        }
+
+        // Check Song Complete
+        if (songTime >= songDurationRef.current) {
+          sharedAudioEngine.stop();
+          const final = { ...statsRef.current };
+          setHudStats(final);
+          if (!opts.botplay) {
+            const saved = saveScoreIfBest(song.id, difficulty, {
+              score: final.score,
+              accuracy: final.accuracy,
+              rank: final.rank,
+              misses: final.misses,
+              maxCombo: final.maxCombo,
+            });
+            setIsNewBest(saved.isNewBest);
+            if (saved.isNewBest) onScoreSaved();
+          }
+          setPhase('RESULTS');
+          phaseRef.current = 'RESULTS';
+        }
+
+        if (now - lastHudSyncRef.current > 65) {
+          setHudStats({ ...statsRef.current });
+          setHudTimeMs(Math.max(0, songTime));
+          lastHudSyncRef.current = now;
+        }
+      }
+
+      // Decay flashes
+      for (let i = 0; i < 4; i++) {
+        playerHitFlashRef.current[i] = Math.max(0, playerHitFlashRef.current[i] - dtSec * 4.8);
+        oppHitFlashRef.current[i] = Math.max(0, oppHitFlashRef.current[i] - dtSec * 4.8);
+      }
+
+      // ---------- DRAW STAGE ----------
+      ctx.fillStyle = '#0E1015';
+      ctx.fillRect(0, 0, cw, ch);
+
+      // Subtle beat-synced camera zoom
+      const zoomBoost = beatPulse * 0.024 * opts.beatZoomIntensity;
+      ctx.save();
+      ctx.translate(cw / 2, ch / 2);
+      ctx.scale(1 + zoomBoost, 1 + zoomBoost);
+      ctx.translate(-cw / 2, -ch / 2);
+
+      // Beat-triggered idle dance & frame advance
+      const beatIndex = Math.floor(beatPhase);
+      if (beatIndex !== lastBeatIndexRef.current) {
+        lastBeatIndexRef.current = beatIndex;
+        if (now >= oppAnimRef.current.poseUntil) oppSparrowRef.current?.dance();
+        if (now >= playerAnimRef.current.poseUntil) playerSparrowRef.current?.dance();
+        gfAnimRef.current?.dance();
+      }
+      oppSparrowRef.current?.update(dtSec);
+      playerSparrowRef.current?.update(dtSec);
+      gfAnimRef.current?.update(dtSec);
+
+      // Background illustration OR custom parsed stage.xml layers
+      if (customStage) {
+        const stScale = (cw / 1280) * Math.min(1.25, customStage.data.zoom);
+        ctx.save();
+        ctx.translate(cw / 2, ch / 2);
+        ctx.scale(stScale, stScale);
+        ctx.translate(-customStage.data.startCamPosX, -customStage.data.startCamPosY);
+        for (const el of customStage.data.elements) {
+          ctx.save();
+          ctx.globalAlpha = el.alpha;
+          if (el.kind === 'solid' || el.kind === 'box') {
+            ctx.fillStyle = el.color || '#1A1E29';
+            ctx.fillRect(el.x, el.y, el.width ?? 240, el.height ?? 160);
+          } else if (el.kind === 'sprite') {
+            const key = (el.sprite || el.name || '').toLowerCase().replace(/\.(png|jpg|jpeg|webp)$/i, '');
+            const img = customStage.spriteImages[key];
+            if (img && img.complete && img.naturalWidth > 0) {
+              ctx.imageSmoothingEnabled = el.antialiasing;
+              ctx.translate(el.x, el.y);
+              if (el.angle) ctx.rotate((el.angle * Math.PI) / 180);
+              ctx.scale(el.flipX ? -el.scaleX : el.scaleX, el.flipY ? -el.scaleY : el.scaleY);
+              ctx.drawImage(img, 0, 0);
+            }
+          }
+          ctx.restore();
+        }
+        ctx.restore();
+      } else {
+        const bg = bgImgRef.current;
+        if (bg) {
+          const imgAspect = bg.width / bg.height;
+          const viewAspect = cw / ch;
+          let dw = cw;
+          let dh = ch;
+          let dx = 0;
+          let dy = 0;
+          if (imgAspect > viewAspect) {
+            dw = ch * imgAspect;
+            dx = (cw - dw) / 2;
+          } else {
+            dh = cw / imgAspect;
+            dy = (ch - dh) / 2;
+          }
+          ctx.drawImage(bg, dx, dy, dw, dh);
+        } else {
+          const grad = ctx.createLinearGradient(0, 0, 0, ch);
+          grad.addColorStop(0, '#161A26');
+          grad.addColorStop(1, '#0E1015');
+          ctx.fillStyle = grad;
+          ctx.fillRect(0, 0, cw, ch);
+        }
+      }
+
+      // Measured contrast scrim so arrows & performers pop cleanly
+      const scrim = ctx.createLinearGradient(0, 0, 0, ch);
+      scrim.addColorStop(0, 'rgba(10, 12, 18, 0.52)');
+      scrim.addColorStop(0.55, 'rgba(10, 12, 18, 0.22)');
+      scrim.addColorStop(1, 'rgba(10, 12, 18, 0.68)');
+      ctx.fillStyle = scrim;
+      ctx.fillRect(0, 0, cw, ch);
+
+      // Stage floor characters (use real Sparrow / Animate Atlas animators when assigned!)
+      const stageFloorY = ch * 0.84;
+      const charScale = Math.max(0.62, Math.min(1.08, Math.min(cw / 1280, ch / 760)));
+      const maxCharRefH = Math.max(
+        oppSparrowRef.current?.getReferenceHeight() ?? 0,
+        playerSparrowRef.current?.getReferenceHeight() ?? 0,
+        gfAnimRef.current?.getReferenceHeight() ?? 0,
+      );
+      // Preserve canonical FNF height ratios between Dad (~767px), GF (~668px), and BF (~412px)
+      const fnfUnitScale = maxCharRefH > 320 ? Math.min(0.62, 430 / maxCharRefH) : 0.92;
+
+      if (gfAnimRef.current && gfChar) {
+        const gfScale = gfChar.data.scale * charScale * fnfUnitScale * 0.94;
+        gfAnimRef.current.draw(ctx, cw * 0.5, stageFloorY - 24 * charScale, {
+          flipX: gfChar.data.flipX,
+          scale: gfScale,
+          antialiasing: gfChar.data.antialiasing,
+        });
+      } else {
+        drawBoombox(ctx, cw * 0.5, stageFloorY - 12 * charScale, charScale * 0.9, beatPhase);
+      }
+
+      if (oppSparrowRef.current && opponentChar) {
+        const oppRef = oppSparrowRef.current.getReferenceHeight();
+        const oppFit = oppRef > 320 ? fnfUnitScale : 0.92;
+        oppSparrowRef.current.draw(ctx, cw * 0.25, stageFloorY, {
+          flipX: opponentChar.data.flipX,
+          scale: opponentChar.data.scale * charScale * oppFit,
+          antialiasing: opponentChar.data.antialiasing,
+        });
+      } else {
+        drawPerformer(
+          ctx,
+          cw * 0.25,
+          stageFloorY,
+          charScale,
+          false,
+          beatPhase,
+          oppAnimRef.current,
+          now,
+          song.accentColor || '#F5A623',
+        );
+      }
+
+      if (playerSparrowRef.current && playerChar) {
+        const plyRef = playerSparrowRef.current.getReferenceHeight();
+        const plyFit = plyRef > 320 ? fnfUnitScale : 0.92;
+        playerSparrowRef.current.draw(ctx, cw * 0.75, stageFloorY, {
+          flipX: !playerChar.data.flipX,
+          scale: playerChar.data.scale * charScale * plyFit,
+          antialiasing: playerChar.data.antialiasing,
+        });
+      } else {
+        drawPerformer(ctx, cw * 0.75, stageFloorY, charScale, true, beatPhase, playerAnimRef.current, now, '#00C8E6');
+      }
+
+      ctx.restore();
+
+      // ---------- DRAW LANE UNDERLAYS ----------
+      if (opts.laneUnderlayOpacity > 0) {
+        const drawUnderlay = (isPlayer: boolean) => {
+          if (opts.middlescroll && !isPlayer) return;
+          const info = getReceptorCoords(cw, ch, isPlayer, 0);
+          const pad = 16;
+          ctx.fillStyle = `rgba(10, 12, 18, ${opts.laneUnderlayOpacity})`;
+          ctx.fillRect(info.groupCenterX - info.totalLaneWidth / 2 - pad, 0, info.totalLaneWidth + pad * 2, ch);
+          ctx.strokeStyle = 'rgba(255,255,255,0.06)';
+          ctx.lineWidth = 1;
+          ctx.strokeRect(info.groupCenterX - info.totalLaneWidth / 2 - pad, 0, info.totalLaneWidth + pad * 2, ch);
+        };
+        drawUnderlay(false);
+        drawUnderlay(true);
+      }
+
+      // ---------- DRAW RECEPTORS (Sparrow default.png + default.xml) ----------
+      const noteskin = noteskinRef.current;
+      const drawStrumSet = (isPlayer: boolean) => {
+        if (opts.middlescroll && !isPlayer) return;
+        for (let lane = 0; lane < 4; lane++) {
+          const l = lane as LaneDirection;
+          const { x, y, arrowSize } = getReceptorCoords(cw, ch, isPlayer, l);
+          const pressed = isPlayer && !opts.botplay && pressedRef.current[l];
+          const flash = isPlayer ? playerHitFlashRef.current[l] : oppHitFlashRef.current[l];
+          if (noteskin && noteskin.image.complete && noteskin.image.naturalWidth > 0) {
+            const noteScale = arrowSize / 154;
+            if (flash > 0.05) {
+              const confirmFrames = noteskin.atlas.animationsByPrefix[NOTE_CONFIRM_PREFIX[l]];
+              const idx =
+                confirmFrames && confirmFrames.length > 0
+                  ? Math.min(confirmFrames.length - 1, Math.floor((1 - flash) * confirmFrames.length))
+                  : 0;
+              const cf = confirmFrames?.[idx] || findNoteFrame(noteskin, NOTE_RECEPTOR_NAMES[l]);
+              if (cf) {
+                drawSparrowFrameCentered(ctx, noteskin.image, cf, x, y, noteScale, 1);
+                continue;
+              }
+            } else if (pressed) {
+              const pressFrames = noteskin.atlas.animationsByPrefix[NOTE_PRESS_PREFIX[l]];
+              const pf = pressFrames?.[0] || findNoteFrame(noteskin, NOTE_RECEPTOR_NAMES[l]);
+              if (pf) {
+                drawSparrowFrameCentered(ctx, noteskin.image, pf, x, y, noteScale, 1);
+                continue;
+              }
+            } else {
+              const rf = findNoteFrame(noteskin, NOTE_RECEPTOR_NAMES[l]);
+              if (rf) {
+                drawSparrowFrameCentered(ctx, noteskin.image, rf, x, y, noteScale, 0.96);
+                continue;
+              }
+            }
+          }
+          drawArrowReceptor(ctx, x, y, arrowSize, l, pressed, flash);
+        }
+      };
+      drawStrumSet(false);
+      drawStrumSet(true);
+
+      // ---------- DRAW NOTES & SUSTAIN TAILS ----------
+      const dirSign = opts.downscroll ? -1 : 1;
+      for (const n of notesRef.current) {
+        if (opts.middlescroll && !n.isPlayer) continue;
+        if (n.hit && (n.sLen <= 0 || n.holdFinished)) continue;
+
+        const { x, y: receptorY, arrowSize } = getReceptorCoords(cw, ch, n.isPlayer, n.lane);
+        const diffMs = n.time - songTime;
+        const headY = receptorY + diffMs * pxPerMs * dirSign;
+        const tailEndY = receptorY + (diffMs + n.sLen) * pxPerMs * dirSign;
+
+        // Cull offscreen notes
+        const minY = Math.min(headY, tailEndY);
+        const maxY = Math.max(headY, tailEndY);
+        if (maxY < -100 || minY > ch + 100) continue;
+
+        const alpha = n.missed ? 0.35 : n.isPlayer ? 1 : 0.88;
+        const noteScale = arrowSize / 154;
+
+        // Draw sustain hold tail using Sparrow hold pieces + end cap
+        if (n.sLen > 0) {
+          const sustainStartY = n.holding ? receptorY : headY;
+          const totalDist = Math.abs(tailEndY - sustainStartY);
+          if (totalDist > 2) {
+            const piece = noteskin ? findNoteFrame(noteskin, NOTE_HOLD_PIECE_NAMES[n.lane]) : null;
+            const endCap = noteskin ? findNoteFrame(noteskin, NOTE_HOLD_END_NAMES[n.lane]) : null;
+            if (noteskin && piece && endCap && noteskin.image.complete && noteskin.image.naturalWidth > 0) {
+              const tailW = piece.width * noteScale;
+              const capH = endCap.height * noteScale;
+              const bodyH = Math.max(0, totalDist - capH * 0.85);
+              ctx.save();
+              ctx.globalAlpha = alpha * (n.holding ? 0.92 : 0.72);
+              const bodyTopY = opts.downscroll ? tailEndY + capH * 0.85 : sustainStartY;
+              if (bodyH > 1) {
+                ctx.drawImage(
+                  noteskin.image,
+                  piece.x,
+                  piece.y,
+                  piece.width,
+                  piece.height,
+                  x - tailW / 2,
+                  bodyTopY,
+                  tailW,
+                  bodyH,
+                );
+              }
+              const capDrawY = opts.downscroll ? tailEndY : tailEndY - capH * 0.85;
+              ctx.save();
+              if (opts.downscroll) {
+                ctx.translate(x, capDrawY + capH / 2);
+                ctx.scale(1, -1);
+                ctx.drawImage(
+                  noteskin.image,
+                  endCap.x,
+                  endCap.y,
+                  endCap.width,
+                  endCap.height,
+                  -tailW / 2,
+                  -capH / 2,
+                  tailW,
+                  capH,
+                );
+              } else {
+                ctx.drawImage(
+                  noteskin.image,
+                  endCap.x,
+                  endCap.y,
+                  endCap.width,
+                  endCap.height,
+                  x - tailW / 2,
+                  capDrawY,
+                  tailW,
+                  capH,
+                );
+              }
+              ctx.restore();
+              ctx.restore();
+            } else {
+              const tailW = arrowSize * 0.36;
+              const topY = Math.min(sustainStartY, tailEndY);
+              ctx.save();
+              ctx.globalAlpha = alpha * (n.holding ? 0.92 : 0.72);
+              ctx.fillStyle = LANE_COLORS[n.lane].main;
+              ctx.strokeStyle = '#0B0D12';
+              ctx.lineWidth = 2;
+              ctx.beginPath();
+              ctx.roundRect(x - tailW / 2, topY, tailW, totalDist, tailW / 2);
+              ctx.fill();
+              ctx.stroke();
+              ctx.restore();
+            }
+          }
+        }
+
+        // Draw note head using Sparrow arrow texture
+        if (!n.hit) {
+          const headFrame = noteskin ? findNoteFrame(noteskin, NOTE_HEAD_NAMES[n.lane]) : null;
+          if (noteskin && headFrame && noteskin.image.complete && noteskin.image.naturalWidth > 0) {
+            drawSparrowFrameCentered(ctx, noteskin.image, headFrame, x, headY, noteScale, alpha);
+          } else {
+            drawArrowNote(ctx, x, headY, arrowSize, n.lane, alpha);
+          }
+        }
+      }
+
+      // ---------- DRAW SPARROW NOTE SPLASHES (on SICK hits) ----------
+      const splashAtlas = noteSplashesRef.current;
+      if (activeSplashesRef.current.length > 0 && splashAtlas && splashAtlas.image.complete && splashAtlas.image.naturalWidth > 0) {
+        const splashFps = 24;
+        const arrowSize = Math.max(46, Math.min(72, cw * 0.052));
+        const splashScale = (arrowSize / 115) * 1.15;
+        activeSplashesRef.current = activeSplashesRef.current.filter((s) => {
+          const frames = splashAtlas.atlas.animationsByPrefix[s.prefix];
+          if (!frames || frames.length === 0) return false;
+          const idx = Math.floor(((now - s.spawnAt) / 1000) * splashFps);
+          if (idx >= frames.length) return false;
+          const frame = frames[Math.max(0, idx)];
+          const fade = idx >= frames.length - 1 ? 0.65 : 0.92;
+          drawSparrowFrameCentered(ctx, splashAtlas.image, frame, s.x, s.y, splashScale, fade);
+          return true;
+        });
+      }
+
+      // ---------- DRAW READY / SET / GO COUNTDOWN IMAGES ----------
+      if (currentPhase === 'COUNTDOWN') {
+        const step = lastCountdownStepRef.current;
+        const imgKey: keyof typeof COUNTDOWN_IMAGES | null =
+          step === 1 ? 'ready' : step === 2 ? 'set' : step === 3 ? 'go' : null;
+        if (imgKey) {
+          const img = countdownImgsRef.current[imgKey];
+          if (img && img.complete && img.naturalWidth > 0) {
+            const stepDur = Math.max(420, Math.min(680, beatMs));
+            const stepProgress = Math.min(1, Math.max(0, (now - countdownStepStartRef.current) / stepDur));
+            // Classic FNF pop-in & smooth fade-out across the beat
+            const alpha = Math.pow(1 - stepProgress, 1.3);
+            const popScale = 1 + (1 - Math.min(1, stepProgress * 3.5)) * 0.14;
+            const fitScale = Math.min(1, (cw * 0.56) / img.naturalWidth, (ch * 0.34) / img.naturalHeight);
+            const dw = img.naturalWidth * fitScale * popScale;
+            const dh = img.naturalHeight * fitScale * popScale;
+            ctx.save();
+            ctx.globalAlpha = alpha;
+            ctx.drawImage(img, cw / 2 - dw / 2, ch / 2 - dh / 2, dw, dh);
+            ctx.restore();
+          }
+        }
+      }
+
+      // ---------- DRAW JUDGEMENT & COMBO SPRITES ----------
+      if (opts.showJudgements && popupsRef.current.length > 0) {
+        const ratingSprites = ratingSpritesRef.current;
+        const maxAgeSec = 0.85;
+        popupsRef.current = popupsRef.current.filter((p) => (now - p.spawnAt) / 1000 < maxAgeSec);
+
+        for (const p of popupsRef.current) {
+          const t = (now - p.spawnAt) / 1000;
+          const fade = t > 0.45 ? Math.max(0, 1 - (t - 0.45) / (maxAgeSec - 0.45)) : 1;
+          const baseX = cw * 0.48 + p.seedX;
+          const baseY = ch * 0.41;
+          const ratingY = baseY + p.seedVy * t + 0.5 * 550 * t * t;
+          const scalePop = t < 0.06 ? 1 + (0.06 - t) * 2.2 : 1;
+
+          ctx.save();
+          ctx.globalAlpha = fade;
+
+          if (p.kind !== 'miss' && ratingSprites) {
+            const ratingImg = ratingSprites.ratings[p.kind];
+            if (ratingImg && ratingImg.complete && ratingImg.naturalWidth > 0) {
+              const rScale = 0.58 * Math.min(1.15, Math.max(0.75, cw / 1280)) * scalePop;
+              const rw = ratingImg.naturalWidth * rScale;
+              const rh = ratingImg.naturalHeight * rScale;
+              ctx.drawImage(ratingImg, baseX - rw / 2, ratingY - rh / 2, rw, rh);
+
+              // Classic FNF COMBO word + 3-digit zero-padded number sprites (sized from actual PNG dimensions)
+              if (p.combo >= 1) {
+                const uiScale = Math.min(1.15, Math.max(0.75, cw / 1280));
+                const numY = baseY + 66 * uiScale + p.comboVy * t + 0.5 * 430 * t * t;
+                const nScale = 0.38 * uiScale;
+                const digitSpacing = 39 * uiScale;
+                const digits = String(p.combo).padStart(3, '0');
+                const comboRightShift = (digits.length - 3) * (digitSpacing * 0.5);
+                const comboLeftEdge = baseX - 130 * uiScale - comboRightShift;
+
+                for (let i = 0; i < digits.length; i++) {
+                  const d = parseInt(digits[i], 10);
+                  const dImg = ratingSprites.numbers[d];
+                  if (dImg && dImg.complete && dImg.naturalWidth > 0) {
+                    const dw = dImg.naturalWidth * nScale;
+                    const dh = dImg.naturalHeight * nScale;
+                    const cx = comboLeftEdge + i * digitSpacing + digitSpacing / 2;
+                    ctx.drawImage(dImg, cx - dw / 2, numY - dh / 2, dw, dh);
+                  }
+                }
+
+                const cScale = 0.38 * uiScale;
+                const comboImg = ratingSprites.ratings.combo;
+                if (comboImg && comboImg.complete && comboImg.naturalWidth > 0) {
+                  const cwImg = comboImg.naturalWidth * cScale;
+                  const chImg = comboImg.naturalHeight * cScale;
+                  const comboCx = baseX + 68 * uiScale + comboRightShift;
+                  ctx.drawImage(comboImg, comboCx - cwImg / 2, numY - chImg / 2 - 2 * uiScale, cwImg, chImg);
+                }
+              }
+              ctx.restore();
+              continue;
+            }
+          }
+
+          // Fallback text (always used for MISS)
+          ctx.translate(baseX, ratingY);
+          ctx.scale(scalePop, scalePop);
+          ctx.textAlign = 'center';
+          ctx.font = 'italic 800 44px "Barlow Condensed", sans-serif';
+          ctx.lineWidth = 6;
+          ctx.strokeStyle = '#0B0D12';
+          const label = JUDGEMENT_CONFIG[p.kind].label;
+          ctx.strokeText(label, 0, 0);
+          ctx.fillStyle = JUDGEMENT_CONFIG[p.kind].color;
+          ctx.fillText(label, 0, 0);
+          ctx.restore();
+        }
+      }
+
+      rafRef.current = requestAnimationFrame(tick);
+    };
+
+    lastFrameRef.current = performance.now();
+    rafRef.current = requestAnimationFrame(tick);
+
+    return () => {
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+    };
+  }, [chart.scrollSpeed, customStage, difficulty, getReceptorCoords, gfChar, onScoreSaved, opponentChar, playerChar, song, spawnHitSplash]);
+
+  const healthPct = Math.max(0, Math.min(100, (hudStats.health / 2) * 100));
+  const progressPct = hudDurationMs > 0 ? Math.min(100, (hudTimeMs / hudDurationMs) * 100) : 0;
+
+  return (
+    <div className="relative h-screen w-full overflow-hidden bg-[#0E1015] select-none">
+      {/* Main 60fps Rhythm Canvas */}
+      <canvas ref={canvasRef} className="block h-full w-full" />
+
+      {/* Top Compact Song Progress & Utility Bar */}
+      <div className="pointer-events-none fixed inset-x-0 top-0 z-20 flex items-center justify-between gap-4 px-5 py-3">
+        <div className="flex items-center gap-3 text-xs text-slate-300">
+          <span className="font-display text-lg font-extrabold tracking-wide text-white uppercase">
+            {song.meta.displayName || song.meta.name}
+          </span>
+          <span aria-hidden="true" className="text-slate-500">·</span>
+          <span className="capitalize text-amber-400 font-medium">{difficulty}</span>
+          <span aria-hidden="true" className="text-slate-500">·</span>
+          <span className="font-mono-tabular">{song.meta.bpm} BPM</span>
+          {options.botplay && (
+            <>
+              <span aria-hidden="true" className="text-slate-500">·</span>
+              <span className="font-medium text-cyan-400">Botplay</span>
+            </>
+          )}
+          {options.opponentMode && song.meta.opponentModeAllowed !== false && (
+            <>
+              <span aria-hidden="true" className="text-slate-500">·</span>
+              <span className="font-medium text-amber-300">Opponent Mode</span>
+            </>
+          )}
+        </div>
+
+        {/* Center Song Progress */}
+        <div className="hidden md:flex items-center gap-3 w-72">
+          <span className="font-mono-tabular text-xs text-slate-300 w-10 text-right">{formatTimeMs(hudTimeMs)}</span>
+          <div className="relative h-1.5 flex-1 overflow-hidden rounded-full bg-white/15">
+            <div
+              className="h-full rounded-full bg-[#F5A623] transition-[width] duration-75"
+              style={{ width: `${progressPct}%` }}
+            />
+          </div>
+          <span className="font-mono-tabular text-xs text-slate-400 w-10">{formatTimeMs(hudDurationMs)}</span>
+        </div>
+
+        <div className="pointer-events-auto flex items-center gap-2">
+          {options.showFps && (
+            <span className="font-mono-tabular text-xs text-slate-400 mr-2">{fps} FPS</span>
+          )}
+          <button
+            onClick={togglePause}
+            aria-label="Pause"
+            className="flex h-9 w-9 items-center justify-center rounded-md bg-black/55 text-slate-200 border border-white/10 hover:bg-black/80 hover:text-white transition-colors"
+          >
+            {phase === 'PAUSED' ? <Play className="h-4 w-4" /> : <Pause className="h-4 w-4" />}
+          </button>
+          <button
+            onClick={startSongFlow}
+            aria-label="Restart Track"
+            className="flex h-9 w-9 items-center justify-center rounded-md bg-black/55 text-slate-200 border border-white/10 hover:bg-black/80 hover:text-white transition-colors"
+          >
+            <RotateCcw className="h-4 w-4" />
+          </button>
+        </div>
+      </div>
+
+      {/* Bottom Classic FNF Health Bar & Telemetry */}
+      <div className="pointer-events-none fixed inset-x-0 bottom-0 z-20 flex flex-col items-center gap-2 px-6 pb-4">
+        {/* Touch Lane Buttons for mobile / pointer testing */}
+        <div className="pointer-events-auto flex md:hidden items-center justify-center gap-3 pb-2">
+          {([0, 1, 2, 3] as LaneDirection[]).map((lane) => (
+            <button
+              key={lane}
+              onPointerDown={() => {
+                pressedRef.current[lane] = true;
+                handleLanePress(lane);
+              }}
+              onPointerUp={() => {
+                pressedRef.current[lane] = false;
+              }}
+              onPointerLeave={() => {
+                pressedRef.current[lane] = false;
+              }}
+              className="flex h-14 w-16 items-center justify-center rounded-lg border-2 font-mono text-sm font-bold text-white active:scale-95 transition-transform"
+              style={{
+                borderColor: LANE_COLORS[lane].main,
+                backgroundColor: `${LANE_COLORS[lane].dark}CC`,
+              }}
+            >
+              {formatKeyCode(
+                lane === 0
+                  ? options.keyBinds.left
+                  : lane === 1
+                    ? options.keyBinds.down
+                    : lane === 2
+                      ? options.keyBinds.up
+                      : options.keyBinds.right,
+              )}
+            </button>
+          ))}
+        </div>
+
+        <div className="w-full max-w-[601px]">
+          <div className="relative isolate w-full aspect-[601/19]">
+            {/* Character-colored fill layer (dynamically reflects active Opponent & Player colors) */}
+            <div className="absolute inset-x-[4px] inset-y-[3px] flex overflow-hidden rounded-[2px] bg-[#1A1E29]">
+              <div
+                className="h-full transition-[width] duration-75"
+                style={{
+                  width: `${100 - healthPct}%`,
+                  backgroundColor: opponentChar?.data.color || song.accentColor || '#AF66CE',
+                }}
+              />
+              <div
+                className="h-full transition-[width] duration-75"
+                style={{
+                  width: `${healthPct}%`,
+                  backgroundColor: playerChar?.data.color || '#31B0D1',
+                }}
+              />
+            </div>
+            {/* Authentic FNF healthBar.png border multiplied cleanly over the dynamic character colors */}
+            <img
+              src={HEALTH_BAR_IMG_URL}
+              alt="Health bar"
+              className="pointer-events-none absolute inset-0 h-full w-full mix-blend-multiply select-none"
+            />
+          </div>
+          <div className="mt-2 flex items-center justify-center gap-4 font-mono-tabular text-xs font-semibold text-white drop-shadow-[0_1px_3px_rgba(0,0,0,0.95)]">
+            <span>Score: {formatScore(hudStats.score)}</span>
+            <span aria-hidden="true" className="text-slate-500">·</span>
+            <span>Misses: {hudStats.misses}</span>
+            <span aria-hidden="true" className="text-slate-500">·</span>
+            <span>Accuracy: {hudStats.accuracy.toFixed(1)}%</span>
+            <span aria-hidden="true" className="text-slate-500">·</span>
+            <span>Rank: {hudStats.rank}{hudStats.isFC && hudStats.totalNotesHitOrMissed > 0 ? ' (FC)' : ''}</span>
+          </div>
+        </div>
+      </div>
+
+      {/* Screen-reader / accessible countdown announcement (visual rendered on canvas) */}
+      {phase === 'COUNTDOWN' && countdownStep > 0 && countdownStep <= 3 && (
+        <span className="sr-only" aria-live="polite">
+          {countdownStep === 1 ? 'Ready' : countdownStep === 2 ? 'Set' : 'Go'}
+        </span>
+      )}
+
+      {/* Loading / Audio Error Overlay (funkay.png) */}
+      {phase === 'LOADING' && (
+        <div className="fixed inset-0 z-40 flex flex-col items-center justify-center bg-[#CAFF4D]">
+          <img
+            src={LOADING_FUNKAY_URL}
+            alt="Loading..."
+            className="h-full w-full object-contain select-none"
+          />
+          {loadError ? (
+            <div className="fixed bottom-8 left-1/2 -translate-x-1/2 w-[90%] max-w-md rounded-xl border border-red-500/40 bg-[#1A1E29]/95 p-5 text-center shadow-2xl">
+              <h2 className="font-display text-2xl font-bold text-red-400 uppercase">Audio Load Failed</h2>
+              <p className="mt-1.5 text-sm text-slate-200">{loadError}</p>
+              <button
+                onClick={() => onExit(session.returnTo)}
+                className="mt-4 rounded-lg bg-[#F5A623] px-5 py-2 text-sm font-bold text-[#0E1015] hover:bg-[#FFB740]"
+              >
+                Back
+              </button>
+            </div>
+          ) : (
+            <div className="fixed bottom-5 right-6 flex items-center gap-2 rounded-md bg-black/75 px-3.5 py-2 text-xs font-medium text-white backdrop-blur-sm">
+              <Volume2 className="h-3.5 w-3.5 text-[#CAFF4D]" />
+              <span>
+                {song.source === 'builtin'
+                  ? 'Synthesizing track audio...'
+                  : 'Decoding mod audio stems...'}
+              </span>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Pause Overlay */}
+      {phase === 'PAUSED' && (
+        <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/75 backdrop-blur-sm">
+          <div className="w-full max-w-sm rounded-xl border border-white/10 bg-[#161A24] p-7">
+            <h2 className="font-display italic text-5xl font-extrabold uppercase tracking-tight text-white">
+              Paused
+            </h2>
+            <p className="mt-1 text-xs text-slate-400">
+              {song.meta.displayName || song.meta.name} · {difficulty} · {song.meta.bpm} BPM
+            </p>
+            <div className="mt-6 flex flex-col gap-2.5">
+              <button
+                onClick={togglePause}
+                className="flex w-full items-center justify-center gap-2 rounded-lg bg-[#F5A623] px-5 py-3 text-sm font-semibold text-[#0E1015] hover:bg-[#FFB740] transition-colors"
+              >
+                <Play className="h-4 w-4" />
+                Resume
+              </button>
+              <button
+                onClick={startSongFlow}
+                className="flex w-full items-center justify-center gap-2 rounded-lg bg-white/10 px-5 py-3 text-sm font-medium text-white hover:bg-white/15 transition-colors"
+              >
+                <RotateCcw className="h-4 w-4" />
+                Restart Song
+              </button>
+              <button
+                onClick={onOpenOptions}
+                className="flex w-full items-center justify-center gap-2 rounded-lg bg-white/5 border border-white/10 px-5 py-3 text-sm font-medium text-slate-200 hover:bg-white/10 transition-colors"
+              >
+                <Settings className="h-4 w-4" />
+                Options
+              </button>
+              <button
+                onClick={() => onExit(session.returnTo)}
+                className="flex w-full items-center justify-center gap-2 rounded-lg px-5 py-2.5 text-sm font-medium text-slate-400 hover:text-white transition-colors"
+              >
+                <LogOut className="h-4 w-4" />
+                {session.returnTo === 'EDITORS' ? 'Back to Editor' : 'Exit to Menu'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Game Over Overlay */}
+      {phase === 'GAME_OVER' && (
+        <div className="fixed inset-0 z-40 flex items-center justify-center bg-[#090B0F]/92">
+          <div className="w-full max-w-md rounded-xl border border-red-500/30 bg-[#18131A] p-8 text-center">
+            <h2 className="font-display italic text-6xl font-extrabold uppercase tracking-tight text-[#F9393F]">
+              Mic Dropped
+            </h2>
+            <p className="mt-2 text-sm text-slate-300">
+              Health ran out on {song.meta.displayName || song.meta.name} ({difficulty}).
+            </p>
+            <div className="mt-6 flex justify-center gap-6 font-mono-tabular text-xs text-slate-300">
+              <span>Score: {formatScore(hudStats.score)}</span>
+              <span>Max Combo: {hudStats.maxCombo}</span>
+              <span>Misses: {hudStats.misses}</span>
+            </div>
+            <div className="mt-7 flex items-center justify-center gap-3">
+              <button
+                onClick={startSongFlow}
+                className="flex items-center gap-2 rounded-lg bg-[#F5A623] px-6 py-3 text-sm font-semibold text-[#0E1015] hover:bg-[#FFB740]"
+              >
+                <RotateCcw className="h-4 w-4" />
+                Retry Track
+              </button>
+              <button
+                onClick={() => onExit(session.returnTo)}
+                className="rounded-lg bg-white/10 px-5 py-3 text-sm font-medium text-white hover:bg-white/15"
+              >
+                Back to Menu
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Results Summary Modal */}
+      {phase === 'RESULTS' && (
+        <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/82 backdrop-blur-sm p-4">
+          <div className="w-full max-w-lg rounded-xl border border-white/10 bg-[#161A24] p-8">
+            <div className="flex items-start justify-between gap-4 border-b border-white/10 pb-5">
+              <div>
+                <p className="text-xs text-slate-400">
+                  Track Complete · <span className="capitalize">{difficulty}</span>
+                  {isNewBest && !options.botplay ? ' · New Personal Best' : ''}
+                </p>
+                <h2 className="mt-1 font-display italic text-5xl font-extrabold uppercase tracking-tight text-white">
+                  {song.meta.displayName || song.meta.name}
+                </h2>
+              </div>
+              <div className="text-right">
+                <div className="font-display italic text-6xl font-extrabold leading-none text-[#F5A623]">
+                  {hudStats.rank}
+                </div>
+                <div className="mt-1 font-mono-tabular text-xs text-slate-400">
+                  {hudStats.accuracy.toFixed(2)}%
+                </div>
+              </div>
+            </div>
+
+            <div className="mt-6 grid grid-cols-2 sm:grid-cols-3 gap-y-4 gap-x-6 font-mono-tabular">
+              <div>
+                <div className="text-xs text-slate-400">Final Score</div>
+                <div className="text-xl font-bold text-white">{formatScore(hudStats.score)}</div>
+              </div>
+              <div>
+                <div className="text-xs text-slate-400">Max Combo</div>
+                <div className="text-xl font-bold text-white">{hudStats.maxCombo}</div>
+              </div>
+              <div>
+                <div className="text-xs text-slate-400">Sick</div>
+                <div className="text-xl font-bold text-[#00E5FF]">{hudStats.sick}</div>
+              </div>
+              <div>
+                <div className="text-xs text-slate-400">Good</div>
+                <div className="text-xl font-bold text-[#12E25A]">{hudStats.good}</div>
+              </div>
+              <div>
+                <div className="text-xs text-slate-400">Bad / Shit</div>
+                <div className="text-xl font-bold text-[#F5A623]">{hudStats.bad} / {hudStats.shit}</div>
+              </div>
+              <div>
+                <div className="text-xs text-slate-400">Misses</div>
+                <div className="text-xl font-bold text-[#F9393F]">{hudStats.misses}</div>
+              </div>
+            </div>
+
+            <div className="mt-8 flex flex-wrap items-center justify-end gap-3">
+              <button
+                onClick={startSongFlow}
+                className="flex items-center gap-2 rounded-lg bg-white/10 px-5 py-2.5 text-sm font-medium text-white hover:bg-white/15"
+              >
+                <RotateCcw className="h-4 w-4" />
+                Play Again
+              </button>
+              {onNextWeekSong ? (
+                <button
+                  onClick={onNextWeekSong}
+                  className="flex items-center gap-2 rounded-lg bg-[#F5A623] px-6 py-2.5 text-sm font-semibold text-[#0E1015] hover:bg-[#FFB740]"
+                >
+                  Next Track
+                  <ArrowRight className="h-4 w-4" />
+                </button>
+              ) : (
+                <button
+                  onClick={() => onExit(session.returnTo)}
+                  className="rounded-lg bg-[#F5A623] px-6 py-2.5 text-sm font-semibold text-[#0E1015] hover:bg-[#FFB740]"
+                >
+                  {session.returnTo === 'EDITORS' ? 'Back to Editor' : 'Back to Menu'}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
